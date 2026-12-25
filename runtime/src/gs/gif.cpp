@@ -45,13 +45,13 @@ void walk(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink) {
             continue;
         }
         switch (p.flg) {
-        case 0:
-            sink.packed(static_cast<std::uint32_t>(p.regs >> (p.reg * 4)) & 0xFu, q);
-            if (++p.reg >= p.nreg) {
-                p.reg = 0;
-                if (++p.loop >= p.nloop) p.active = false;
-            }
+        case 0: {
+            const std::uint32_t run = std::min(qwc - i, (p.nloop - p.loop) * p.nreg - p.reg);
+            sink.packed(p, data + static_cast<std::size_t>(i) * 16, run);
+            i += run - 1;
+            if (p.loop >= p.nloop) p.active = false;
             break;
+        }
         case 1:
             for (int half = 0; half < 2 && p.active; ++half) {
                 sink.reglist(static_cast<std::uint32_t>(p.regs >> (p.reg * 4)) & 0xFu, q.d[half]);
@@ -80,7 +80,7 @@ struct GsSink {
         gs::g_state.q = 1.0f;
         if (((q.d[0] >> 46) & 1u) && p.flg == 0) gs::write(0x00, (q.d[0] >> 47) & 0x7FFu);
     }
-    void packed(std::uint32_t reg, const Reg128 &q) { gs::write_packed(reg, q); }
+    void packed(Path &p, const std::uint8_t *data, std::uint32_t qwords) { gs::write_packed_run(p.regs, p.nreg, p.reg, p.loop, data, qwords); }
     void reglist(std::uint32_t reg, std::uint64_t value) { gs::write(reg, value); }
     void image(const std::uint8_t *data, std::uint32_t qwords) { gs::write_image(data, qwords); }
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #if !defined(__EMSCRIPTEN__) && !(defined(__linux__) && !defined(__SWITCH__))
 #include <condition_variable>
 #include <mutex>
@@ -54,6 +55,20 @@ void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, s
 
 void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen);
 double waited_ms(Role role);
+
+// Where the time of the threads goes, for the log.
+enum class Part { Programs, Packets, Count };
+inline std::uint64_t ticks() {
+#ifdef __SWITCH__
+    std::uint64_t t;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
+    return t;
+#else
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+void add_ticks(Part part, std::uint64_t spent);
+double part_ms(Part part);
 void notify(std::atomic<std::uint32_t> &value);
 
 }

@@ -54,6 +54,8 @@ void write(std::uint32_t reg, std::uint64_t value);
 void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);
 void write_packed(std::uint32_t reg, const Reg128 &q);
+// Several qwords of a packed packet that all belong to it; reg and loop say where in the packet they start.
+void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg, std::uint32_t &loop, const std::uint8_t *data, std::uint32_t qwords);
 void write_image(const std::uint8_t *data, std::uint32_t qwords);
 void read_image(std::uint8_t *data, std::uint32_t qwords);
 void render_read_image(std::uint8_t *data, std::uint32_t qwords);

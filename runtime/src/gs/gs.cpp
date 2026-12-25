@@ -590,7 +590,7 @@ void kick(bool draw) {
 #ifdef PS2_GPU
         if (gpu_on()) gpu::draw(s, s.queue, needed);
 #endif
-        capture::prim(s, needed);
+        if (!capture::g_done) capture::prim(s, needed);
         ++g_primitives;
     }
     switch (prim) {
@@ -798,6 +798,38 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
     case 0xF: break;
     default: write(reg, q.d[0]); break;
     }
+}
+
+void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg, std::uint32_t &loop, const std::uint8_t *data, std::uint32_t qwords) {
+    State &s = g_state;
+    static const bool traced = std::getenv("PS2_TRACE_GSSEQ") != nullptr;
+    std::uint32_t at = reg, loops = loop;
+    for (std::uint32_t i = 0; i < qwords; ++i, data += 16) {
+        Reg128 q;
+        std::memcpy(&q, data, 16);
+        const std::uint32_t id = static_cast<std::uint32_t>(regs >> (at * 4)) & 0xFu;
+        if (++at >= nreg) {
+            at = 0;
+            ++loops;
+        }
+        if (id == 1 && !traced) {
+            std::uint32_t qbits;
+            std::memcpy(&qbits, &s.q, 4);
+            s.rgbaq = (q.w[0] & 0xFFu) | ((q.w[1] & 0xFFu) << 8) | ((q.w[2] & 0xFFu) << 16) | ((q.w[3] & 0xFFu) << 24) | (static_cast<std::uint64_t>(qbits) << 32);
+        } else if (id == 2 && !traced) {
+            s.st = q.d[0];
+            std::memcpy(&s.q, &q.w[2], 4);
+        } else if ((id == 4 || id == 5) && !traced) {
+            const bool draw = !((q.w[3] >> 15) & 1u);
+            ++g_writes[draw ? id : id + 8];
+            if (id == 4) vertex(q.w[0] & 0xFFFFu, q.w[1] & 0xFFFFu, (q.w[2] >> 4) & 0xFFFFFFu, static_cast<std::uint8_t>(q.w[3] >> 4), draw);
+            else vertex(q.w[0] & 0xFFFFu, q.w[1] & 0xFFFFu, q.w[2], static_cast<std::uint8_t>(s.fog >> 56), draw);
+        } else {
+            write_packed(id, q);
+        }
+    }
+    reg = at;
+    loop = loops;
 }
 
 void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
@@ -1136,7 +1168,12 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;
         bool presented = false;
         switch (h.type) {
-        case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
+        case queue::kGif: {
+            const std::uint64_t from = queue::ticks();
+            gif::render(static_cast<int>(h.arg0), payload, h.arg1);
+            queue::add_ticks(queue::Part::Packets, queue::ticks() - from);
+            break;
+        }
         case queue::kGifReset: gif::render_reset(); break;
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;

@@ -484,8 +484,13 @@ void xgkick(Unit &u, std::uint32_t address) {
         std::uint32_t nreg = static_cast<std::uint32_t>(tag.d[0] >> 60) & 0xFu;
         if (!nreg) nreg = 16;
         std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
-        for (std::uint32_t i = 0; i < body && count < u.data_qwords; ++i, ++q, ++count)
-            std::memcpy(buffer + count * 16, qword(u, q), 16);
+        for (std::uint32_t left = std::min(body, u.data_qwords - count); left;) {
+            const std::uint32_t from = q & (u.data_qwords - 1), n = std::min(left, u.data_qwords - from);
+            std::memcpy(buffer + count * 16, qword(u, from), n * 16);
+            q += n;
+            count += n;
+            left -= n;
+        }
         done = eop;
     }
     gif::transfer(1, buffer, count);
@@ -1285,8 +1290,14 @@ void run_vu0(std::uint32_t address) {
 
 void run(int n, std::uint32_t address) {
     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
-    if (exact) run_exact(n, address);
-    else if (n == 1) interpret(n, address);
+    float_mode();
+    if (exact) {
+        run_exact(n, address);
+    } else if (n == 1) {
+        const std::uint64_t start = gs::queue::ticks();
+        interpret(n, address);
+        gs::queue::add_ticks(gs::queue::Part::Programs, gs::queue::ticks() - start);
+    }
     else run_vu0(address);
 }
 

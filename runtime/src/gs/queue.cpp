@@ -55,6 +55,23 @@ EM_ASYNC_JS(void, ps2_wait_async, (std::atomic<std::uint32_t> *word, std::uint32
 });
 #endif
 
+std::atomic<std::uint64_t> g_parts[static_cast<int>(Part::Count)];
+
+// One thread adds to each part.
+void add_ticks(Part part, std::uint64_t spent) {
+    auto &p = g_parts[static_cast<int>(part)];
+    p.store(p.load(std::memory_order_relaxed) + spent, std::memory_order_relaxed);
+}
+
+double part_ms(Part part) {
+#ifdef __SWITCH__
+    constexpr double kPerMs = 19200.0;
+#else
+    constexpr double kPerMs = 1e6;
+#endif
+    return static_cast<double>(g_parts[static_cast<int>(part)].load(std::memory_order_relaxed)) / kPerMs;
+}
+
 double waited_ms(Role role) { return static_cast<double>(g_waited_us[static_cast<int>(role)].load(std::memory_order_relaxed)) / 1000.0; }
 
 void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen) {

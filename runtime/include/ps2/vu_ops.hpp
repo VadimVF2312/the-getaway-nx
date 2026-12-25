@@ -12,6 +12,16 @@
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
 
+// The processor itself turns denormals into zeros (float_mode()), so the compiled programs do not have to.
+#if defined(__aarch64__)
+#define PS2_VU_FLUSH 1
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#define PS2_VU_FLUSH 1
+#include <xmmintrin.h>
+#include <emmintrin.h>
+#endif
+
 namespace ps2::vu {
 
 void kick(int unit, std::uint32_t address);
@@ -20,6 +30,18 @@ std::uint32_t itop(int unit);
 void interpret(int unit, std::uint32_t pc);
 
 using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
+
+// Every thread that runs compiled programs has to call this before the first one.
+inline void float_mode() {
+#if defined(__aarch64__)
+    std::uint64_t mode;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(mode));
+    if (!(mode & (1ull << 24))) __asm__ volatile("msr fpcr, %0" : : "r"(mode | (1ull << 24)));
+#elif defined(__x86_64__)
+    const unsigned mode = _mm_getcsr();
+    if ((mode & 0x8040u) != 0x8040u) _mm_setcsr(mode | 0x8040u);
+#endif
+}
 
 // Set apart in the table of compiled programs from the same code run by VU1.
 inline constexpr std::uint64_t kVu0Key = 0x5A5AC3C30F0F9669ull;
@@ -416,11 +438,26 @@ PS2_VU_INLINE v4u vload(const Reg128 &r) {
 PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
 PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
 PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
+#if defined(__aarch64__)
+// Infinities and NaNs become the largest number of their sign; denormals stay, arithmetic reads them as zero.
+PS2_VU_INLINE v4u vfix(v4u x) {
+    const int32x4_t low = vminq_s32((int32x4_t)x, vdupq_n_s32(0x7F7FFFFF));
+    return (v4u)vminq_u32(vreinterpretq_u32_s32(low), vdupq_n_u32(0xFF7FFFFFu));
+}
+#elif defined(PS2_VU_FLUSH)
+PS2_VU_INLINE v4u vfix(v4u x) {
+    const v4i low = vmin_i((v4i)x, (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
+    // Above 0xFF7FFFFF without a sign is above -0x800001 with one, for negative numbers.
+    const v4i over = (low < 0) & (low > (v4i){-0x800001, -0x800001, -0x800001, -0x800001});
+    return ((v4u)low & ~(v4u)over) | (0xFF7FFFFFu & (v4u)over);
+}
+#else
 PS2_VU_INLINE v4u vfix(v4u x) {
     const v4i clamped = vmin_i((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
     const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
     return (x & 0x80000000u) | (v4u)(clamped & normal);
 }
+#endif
 PS2_VU_INLINE v4f vin(v4u x) { return (v4f)vfix(x); }
 PS2_VU_INLINE v4u vout(v4f f) { return vfix((v4u)f); }
 PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vfix((v4u)f); }
@@ -435,6 +472,16 @@ PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
+#ifdef PS2_VU_FLUSH
+PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
+    const v4u ge = (v4u)(vin(a) >= vin(b));
+    return (a & ge) | (b & ~ge);
+}
+PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
+    const v4u le = (v4u)(vin(a) <= vin(b));
+    return (a & le) | (b & ~le);
+}
+#else
 PS2_VU_INLINE v4i vkey(v4u x) {
     const v4u zero = (v4u)((x & 0x7F800000u) == 0u);
     const v4u f = (x & ~zero) | (x & 0x80000000u & zero);
@@ -450,6 +497,7 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
     const v4u le = (v4u)(vkey(a) <= vkey(b));
     return (a & le) | (b & ~le);
 }
+#endif
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
     const v4f f = (v4f)vfix(x) * static_cast<float>(1u << fraction);
@@ -472,6 +520,16 @@ PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
 }
 
 PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
+#if defined(__aarch64__)
+    const uint32x4_t x = (uint32x4_t)vload(v);
+    const std::uint32_t d0 = dest & 8u ? ~0u : 0u, d1 = dest & 4u ? ~0u : 0u, d2 = dest & 2u ? ~0u : 0u, d3 = dest & 1u ? ~0u : 0u;
+    const uint32x4_t zero = vandq_u32(vceqzq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u))), (uint32x4_t)(v4u){8u & d0, 4u & d1, 2u & d2, 1u & d3});
+    const uint32x4_t sign = vandq_u32(vcltzq_s32(vreinterpretq_s32_u32(x)), (uint32x4_t)(v4u){0x80u & d0, 0x40u & d1, 0x20u & d2, 0x10u & d3});
+    const std::uint32_t mac = vaddvq_u32(vorrq_u32(zero, sign));
+    r.mac = mac;
+    const std::uint32_t low = (((mac & 0xFu) + 0xFu) >> 4) | ((((mac & 0xF0u) + 0xF0u) >> 7) & 2u);
+    r.status = (r.status & 0xFF0u) | low | (low << 6);
+#else
     std::uint32_t mac = 0;
     for (int i = 0; i < 4; ++i) {
         if (!(dest & (8u >> i))) continue;
@@ -489,6 +547,7 @@ PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
     if (mac & 0xF000u) status |= 0x8u;
     status |= (status & 0xFu) << 6;
     r.status = (status & ~0x30u) | (r.status & 0x30u);
+#endif
 }
 
 PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {

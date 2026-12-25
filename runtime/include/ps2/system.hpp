@@ -137,6 +137,8 @@ void start_vu_thread();
 void run_vu_thread();
 double vu_thread_idle_ms();
 double thread_waited_ms(int role);
+// Time spent so far in VU1 programs (0) and in taking GIF packets apart, with what they draw (1).
+double thread_part_ms(int part);
 std::uint64_t vu1_interpreted_calls();
 void post_present();
 void set_present_backlog(std::uint32_t frames);

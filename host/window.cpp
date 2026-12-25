@@ -476,7 +476,15 @@ void show_speed() {
     }
     SDL_SetWindowTitle(g_window, title);
     static int seconds_shown = 0;
-    if (++seconds_shown % 5 == 0) std::fprintf(stderr, "[speed]%s, every %u screens, vblank %llu\n", title + 11, ps2::g_options.frame_interval, static_cast<unsigned long long>(ps2::frame_count()));
+    if (++seconds_shown % 5 == 0) {
+        static double last_time = 0.0, last[3] = {};
+        const double time = static_cast<double>(now) / static_cast<double>(SDL_GetPerformanceFrequency()), span = (time - last_time) * 10.0;
+        const double parts[3] = {ps2::thread_part_ms(0), ps2::thread_part_ms(1), ps2::thread_waited_ms(1) - ps2::vu_thread_idle_ms()};
+        std::fprintf(stderr, "[speed]%s, every %u screens, vblank %llu, vu1 programs %.0f%% (waiting for room %.0f%%), gs packets %.0f%%\n", title + 11, ps2::g_options.frame_interval,
+                     static_cast<unsigned long long>(ps2::frame_count()), (parts[0] - last[0]) / span, (parts[2] - last[2]) / span, (parts[1] - last[1]) / span);
+        last_time = time;
+        std::copy(std::begin(parts), std::end(parts), std::begin(last));
+    }
     start = now;
     frames = 0;
     emu_start = emu;

@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -187,6 +188,7 @@ struct SetupCache {
     std::uint32_t flags = 0;
     std::uint64_t key = 0;
     Range tex;
+    std::size_t pushed = 0; // the number of setups in the batch when this one went in last, 0: it is not there
 } g_setup_cache;
 
 struct PreOp {
@@ -238,9 +240,11 @@ void page_size(std::uint32_t psm, std::uint32_t &pw, std::uint32_t &ph) {
 Range region(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
     std::uint32_t pw, ph;
     page_size(psm, pw, ph);
-    const std::uint64_t per_row = std::max<std::uint32_t>(1, bw * 64 / pw);
+    // Pages measure powers of two, and this runs for most primitives.
+    const int sw = std::countr_zero(pw), sh = std::countr_zero(ph);
+    const std::uint64_t per_row = std::max<std::uint32_t>(1, (bw * 64) >> sw);
     const auto page = [&](int x, int y) {
-        return static_cast<std::uint64_t>(bp) * 256 + (static_cast<std::uint64_t>(std::max(x, 0)) / pw + static_cast<std::uint64_t>(std::max(y, 0)) / ph * per_row) * 8192;
+        return static_cast<std::uint64_t>(bp) * 256 + ((static_cast<std::uint64_t>(std::max(x, 0)) >> sw) + (static_cast<std::uint64_t>(std::max(y, 0)) >> sh) * per_row) * 8192;
     };
     Range r;
     r.add(std::min(page(x0, y0), static_cast<std::uint64_t>(bp) * 256), page(x1, y1) + 8192);
@@ -501,9 +505,11 @@ bool read_rect(const std::uint32_t *rec, const std::uint32_t *setup, int &u0, in
 Range pages(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
     std::uint32_t pw, ph;
     page_size(psm, pw, ph);
-    const std::uint64_t per_row = std::max<std::uint32_t>(1, bw * 64 / pw);
+    // Pages measure powers of two, and this runs for most primitives.
+    const int sw = std::countr_zero(pw), sh = std::countr_zero(ph);
+    const std::uint64_t per_row = std::max<std::uint32_t>(1, (bw * 64) >> sw);
     const auto page = [&](int x, int y) {
-        return static_cast<std::uint64_t>(bp) * 256 + (static_cast<std::uint64_t>(std::max(x, 0)) / pw + static_cast<std::uint64_t>(std::max(y, 0)) / ph * per_row) * 8192;
+        return static_cast<std::uint64_t>(bp) * 256 + ((static_cast<std::uint64_t>(std::max(x, 0)) >> sw) + (static_cast<std::uint64_t>(std::max(y, 0)) >> sh) * per_row) * 8192;
     };
     Range r;
     r.add(page(x0, y0), page(x1, y1) + 8192);
@@ -1264,6 +1270,7 @@ void flush_batch() {
     if (b.zwrite) mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
     b.prims.clear();
     b.setups.clear();
+    g_setup_cache.pushed = 0;
     b.boxes.clear();
     g_batch_reads.clear();
     b.key = ~0ull;
@@ -2321,6 +2328,7 @@ void draw(const State &st, const Vertex *v, int count) {
         cache.generation = g_setup_generation;
         cache.attr = attr;
         cache.clut = g_clut_slot;
+        cache.pushed = 0;
         const std::uint32_t *w = cache.setup;
         cache.flags = make_setup(st, attr, cache.setup);
         cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
@@ -2500,12 +2508,13 @@ void draw(const State &st, const Vertex *v, int count) {
     b.zwrite = b.zwrite || (zte && !(flags & 32u));
     const std::size_t setups = b.setups.size() / kSetupWords;
     std::uint32_t setup_index;
-    if (setups && std::memcmp(b.setups.data() + (setups - 1) * kSetupWords, setup, kSetupWords * 4) == 0) {
+    if (setups && ((!streamed && cache.pushed == setups) || std::memcmp(b.setups.data() + (setups - 1) * kSetupWords, setup, kSetupWords * 4) == 0)) {
         setup_index = static_cast<std::uint32_t>(setups - 1);
     } else {
         setup_index = static_cast<std::uint32_t>(setups);
         b.setups.insert(b.setups.end(), setup, setup + kSetupWords);
     }
+    cache.pushed = streamed ? 0 : setup_index + 1;
     if ((flags & 2u) && !streamed) {
         if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
             bool known = false;
