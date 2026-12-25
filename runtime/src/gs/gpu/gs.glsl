@@ -128,6 +128,31 @@ void main() {
 }
 #endif
 
+#ifdef ENTRY_upload_pages
+// Images kept in the layout of the memory: chunks of 512 words, each with where it goes and where it comes from.
+layout(local_size_x = 64) in;
+void main() {
+    uint i = linear_id();
+    if (i >= prm(1u)) return;
+    uint at = prm(0u) + (i >> 9u) * 2u, k = i & 511u;
+    vram[(data[at] + k) & 0xFFFFFu] = cache[data[at + 1u] + k];
+}
+#endif
+
+#ifdef ENTRY_shuffle
+// Strips of eight 16-bit columns, sixteen apart, copied from other columns of the same or another format.
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    uint x = prm(3u) + gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x, row = gl_GlobalInvocationID.y;
+    if (row >= prm(6u)) return;
+    uint y = prm(4u) + row;
+    Loc to = locate(prm(2u), prm(0u), prm(1u), x, y);
+    uint value = load_at(locate(prm(9u), prm(7u), prm(8u), uint(int(x) + int(prm(10u))), uint(int(y) + int(prm(11u)))), 0u);
+    uint change = (~prm(5u) & 0xFFFFu) << to.shift; // the other half of the word is nobody's to write
+    vram[to.word] = (vram[to.word] & ~change) | ((value << to.shift) & change);
+}
+#endif
+
 #ifdef ENTRY_copy_read
 layout(local_size_x = 64) in;
 void main() {
@@ -224,6 +249,8 @@ layout(std140, binding = 3) uniform Setups { uvec4 setups[4096]; };
 #define SETUP(i) setups[at + ((i) >> 2u)][(i) & 3u]
 void load_setup(uint at) {
     s_flags = SETUP(0u);
+    s_fpsm = SETUP(3u);
+    s_fbmsk = SETUP(4u);
     s_modes = SETUP(7u);
     s_aref = SETUP(8u);
     s_fix = SETUP(9u);
@@ -638,6 +665,9 @@ flat in vec4 v_end;
 flat in vec2 v_span;
 #endif
 layout(location = 0, index = 0) out vec4 o_color;
+#ifdef K_FEEDBACK
+layout(binding = 2) uniform sampler2D frame_now; // the frame being drawn to; no pixel is drawn twice between barriers
+#endif
 #ifdef K_BLENDED
 layout(location = 0, index = 1) out vec4 o_factor;
 #endif
@@ -645,6 +675,13 @@ layout(location = 0, index = 1) out vec4 o_factor;
 void main() {
     load_setup(v_setup * 8u);
     vec4 tex = v_tex;
+#ifdef K_FEEDBACK
+    uvec4 dst = uvec4(texelFetch(frame_now, ivec2(gl_FragCoord.xy), 0) * 255.0 + 0.5);
+    uint dst_alpha = s_fpsm == 0x01u ? 0x80u : dst.a;
+    if (has(F_DATE) && (dst_alpha >= 0x80u) != has(F_DATM)) discard;
+    uint scanmsk = mode(28u, 2u), line = uint(gl_FragCoord.y) & 1u;
+    if ((scanmsk == 2u && line == 0u) || (scanmsk == 3u && line != 0u)) discard;
+#endif
 #ifdef K_SPRITE
     if (has(F_TME)) {
         vec2 d = v_end.xy - v_tex.xy, p = floor(gl_FragCoord.xy);
@@ -665,16 +702,51 @@ void main() {
         else c.rgb = clamp(((t.rgb * c.rgb) >> 7) + (tfx == 0u ? 0 : a), 0, 255);
         if (has(F_TCC)) c.a = tfx == 0u ? clamp((t.a * a) >> 7, 0, 255) : tfx == 2u ? clamp(t.a + a, 0, 255) : t.a;
     }
+#ifdef K_FEEDBACK
+    if (has(F_ATE)) {
+#else
     if (u_test != 0 && has(F_ATE)) {
+#endif
         uint av = uint(c.a), atst = mode(0u, 3u);
         bool ok = atst == 1u || (atst == 2u && av < s_aref) || (atst == 3u && av <= s_aref) || (atst == 4u && av == s_aref) ||
                   (atst == 5u && av >= s_aref) || (atst == 6u && av > s_aref) || (atst == 7u && av != s_aref);
+#ifdef K_FEEDBACK
+        // The depth is not written here, unless what fails the test is dropped altogether.
+        if (!ok) {
+            uint afail = mode(4u, 2u);
+            if (afail == 0u || afail == 2u) discard;
+            if (afail == 3u) s_fbmsk |= 0xFF000000u;
+        }
+#else
         if (ok != (u_test == 1)) discard;
+#endif
     }
     if (has(F_FGE)) {
         int f = int(tex.w + 0.01);
         c.rgb = (f * c.rgb + (255 - f) * ivec3(int(s_fogcol & 0xFFu), int((s_fogcol >> 8u) & 0xFFu), int((s_fogcol >> 16u) & 0xFFu))) >> 8;
     }
+#ifdef K_FEEDBACK
+    {
+        bool colclamp = has(F_COLCLAMP);
+        if (has(F_ABE) && (!has(F_PABE) || (c.a & 0x80) != 0)) {
+            ivec3 cd = ivec3(dst.rgb), cs = c.rgb;
+            uint ba = mode(12u, 2u), bb = mode(14u, 2u), bc = mode(16u, 2u), bd = mode(18u, 2u);
+            int cc = bc == 0u ? c.a : bc == 1u ? int(dst_alpha) : int(s_fix);
+            ivec3 av = ba == 0u ? cs : ba == 1u ? cd : ivec3(0);
+            ivec3 bv = bb == 0u ? cs : bb == 1u ? cd : ivec3(0);
+            ivec3 dv = bd == 0u ? cs : bd == 1u ? cd : ivec3(0);
+            ivec3 o = (((av - bv) * cc) >> 7) + dv;
+            c.rgb = colclamp ? clamp(o, 0, 255) : o & 0xFF;
+        } else if (!colclamp) {
+            c.rgb &= 0xFF;
+        }
+        uvec4 result = uvec4(uvec3(c.rgb), uint(c.a & 0xFF) | (has(F_FBA) ? 0x80u : 0u));
+        uint mask = s_fpsm == 0x01u ? s_fbmsk | 0xFF000000u : s_fbmsk;
+        uvec4 keep = uvec4(mask & 0xFFu, (mask >> 8u) & 0xFFu, (mask >> 16u) & 0xFFu, mask >> 24u);
+        o_color = vec4((result & ~keep) | (dst & keep)) / 255.0;
+        return;
+    }
+#endif
     vec3 rgb = vec3(c.rgb);
 #ifdef K_BLENDED
     {

@@ -21,8 +21,8 @@ PS2_HW_FUNCTIONS(X)
 #undef X
 
 constexpr int kSide = 1024;          // of every target
-constexpr int kColors = 4, kDepths = 2, kTargets = kColors + kDepths;
-constexpr std::uint32_t kSetupStride = 32, kMaxSetups = 512, kUniformBytes = 65536;
+constexpr int kColors = 8, kDepths = 2, kTargets = kColors + kDepths;
+constexpr std::uint32_t kSetupStride = 32, kBlockSetups = 512, kMaxSetups = 8192, kUniformBytes = 65536;
 constexpr std::uint32_t kTriangleWords = 8, kSpriteWords = 14;
 constexpr float kDepthScale = 1.0f / 16777216.0f;
 
@@ -45,6 +45,7 @@ struct State {
     std::uint32_t flags = 0, modes = 0, tpsm = 0xFF, source = 0, kind = 0; // the program
     std::uint32_t depth_func = 0, depth_write = 0, blend = 0, equation = 0, factor = 0, mask = 0, afail = 0, twice = 0;
     std::uint32_t scissor_x = 0, scissor_y = 0;
+    std::uint32_t feedback = 0; // the shader reads the frame and does what the blending unit cannot
     bool operator==(const State &o) const { return std::memcmp(this, &o, sizeof o) == 0; }
 };
 struct Draw {
@@ -62,23 +63,27 @@ struct Program {
     bool listed = false, failed = false;
 };
 std::vector<Program> g_list;
-gl::Id g_general[2][2] = {}; // by kind, then opaque or blended
+gl::Id g_general[2][3] = {}; // by kind, then opaque, blended or reading the frame
+void (*g_texture_barrier)() = nullptr;
+constexpr std::size_t kMaxSplits = 256;
 constexpr std::size_t kMaxPrograms = 32;
 const std::uint32_t kKnown[][5] = {
 #include "known_draws.inc"
 };
 
-std::uint64_t g_batches = 0, g_refused[12] = {};
+std::uint64_t g_batches = 0, g_refused[12] = {}, g_left[13] = {}; // batches; tiles since the last report
+int g_why = 12;
 const char *const kReasons[12] = {"shape", "format", "size", "feedback", "date", "scanmask", "blend", "mask", "small", "setups", "colclamp", "other"};
 void explain(const char *why);
 bool refuse(int why) {
     ++g_refused[why];
+    g_why = why;
     explain(kReasons[why]);
     return false;
 }
 
 int program_index(const State &s, std::uint64_t cost) {
-    const std::uint32_t key[5] = {s.flags, s.modes, s.tpsm, s.source, s.kind};
+    const std::uint32_t key[5] = {s.flags, s.modes, s.tpsm, s.source, s.kind + 2 * s.feedback};
     for (std::size_t i = 0; i < g_list.size(); ++i)
         if (std::memcmp(g_list[i].key, key, sizeof key) == 0) {
             g_list[i].used += cost;
@@ -92,10 +97,14 @@ int program_index(const State &s, std::uint64_t cost) {
     return static_cast<int>(g_list.size() - 1);
 }
 
+// kind + 2: the shader reads the frame
 gl::Id build(const std::uint32_t *key, std::uint32_t kind, bool blended) {
+    const bool feedback = kind & 2u;
+    kind &= 1u;
     std::string head = raster_grid() + (kind ? "#define HARDWARE\n#define K_SPRITE\n" : "#define HARDWARE\n");
     // The second colour only exists when the blending unit takes it: some drivers draw nonsense otherwise.
-    if (blended) head += "#define K_BLENDED\n";
+    if (feedback) head += "#define K_FEEDBACK\n";
+    else if (blended) head += "#define K_BLENDED\n";
     if (key) {
         char text[400];
         // Flags 8192 and up to 32768 that do not matter for the draw are off in the key; wrap modes stay in the setup.
@@ -126,6 +135,12 @@ bool open() {
     if (!g_load_program) return false;
     for (std::uint32_t i = 0; i < 4; ++i)
         if (!(g_general[i / 2][i % 2] = build(nullptr, i / 2, i % 2))) return false;
+    g_texture_barrier = reinterpret_cast<void (*)()>(g_options.gl_proc("glTextureBarrier"));
+    if (!g_texture_barrier) g_texture_barrier = reinterpret_cast<void (*)()>(g_options.gl_proc("glTextureBarrierNV"));
+    if (std::getenv("PS2_NO_FEEDBACK")) g_texture_barrier = nullptr;
+    for (std::uint32_t kind = 0; kind < 2 && g_texture_barrier; ++kind)
+        if (!(g_general[kind][2] = build(nullptr, kind + 2, false))) g_texture_barrier = nullptr;
+    std::fprintf(stderr, "[hw] shaders %s the frame\n", g_texture_barrier ? "can read" : "cannot read");
     for (int i = 0; i < kTargets; ++i) {
         pGenTextures(1, &g_targets[i].texture);
         pBindTexture(0x0DE1, g_targets[i].texture);
@@ -190,9 +205,9 @@ void store(int index) {
 }
 
 // Something else is about to read or write this memory.
-void sync(const Range &r, bool write, int except = -1) {
+void sync(const Range &r, bool write, int except = -1, int count = kTargets) {
     if (!g_on) return;
-    for (int i = 0; i < kTargets; ++i) {
+    for (int i = 0; i < count; ++i) {
         Target &t = g_targets[i];
         if (i == except || !t.rows) continue;
         const Range own = t.range();
@@ -245,40 +260,53 @@ int acquire(bool depth, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, i
 // What the fixed hardware has to do for this setup, or false if it cannot.
 bool state_of(const std::uint32_t *w, State &s, bool &skip) {
     const std::uint32_t flags = w[0], modes = w[7];
-    const bool zte = flags & 512u, abe = flags & 8u, tme = flags & 2u;
-    bool ate = flags & 64u;
+    const bool zte = flags & 512u, tme = flags & 2u;
+    bool abe = flags & 8u, ate = flags & 64u;
     const std::uint32_t ztst = (modes >> 8) & 3u, afail = (modes >> 4) & 3u;
     skip = zte && ztst == 0;
-    if (flags & 128u) return refuse(4);
-    if ((modes >> 28) & 2u) return refuse(5);
-    if (abe && !(flags & 2048u)) return refuse(10);
-    if (abe && (flags & 1024u)) return refuse(6);
     s = State{};
     const bool z_write = zte && !(flags & 32u);
     s.depth_func = zte ? (ztst == 1 ? 0x207u : ztst == 2 ? 0x206u : 0x204u) : 0u;
     s.depth_write = z_write;
+    if (ate && (modes & 7u) == 1u) ate = false;
+    if (ate && afail == 1u && !z_write) ate = false; // only the depth would stay
+    int why = -1; // what the fixed hardware cannot do
+    if (flags & 128u) why = 4;
+    if ((modes >> 28) & 2u) why = 5;
+    if (abe && !(flags & 2048u)) why = 10;
+    if (abe && (flags & 1024u)) why = 6;
     for (int i = 0; i < 4; ++i) {
         const std::uint32_t byte = (w[4] >> (8 * i)) & 0xFFu;
         if (i == 3 && w[3] == PSMCT24) continue;
-        if (byte != 0u && byte != 0xFFu) return refuse(7);
+        if (byte != 0u && byte != 0xFFu) why = 7;
         if (!byte) s.mask |= 1u << i;
     }
-    if (ate && (modes & 7u) == 1u) ate = false;
-    if (ate && afail == 1u && !z_write) ate = false; // only the depth would stay
     if (ate) s.afail = afail;
-    if (abe) {
+    if (abe && why < 0) {
         const std::uint32_t a = (modes >> 12) & 3u, b = (modes >> 14) & 3u, c = (modes >> 16) & 3u, d = (modes >> 18) & 3u;
-        // Cs * Ad + Cd: the alpha in the frame counts up to 2 in steps of 1/128, the blending unit up to 1, so it is added twice.
-        s.twice = c == 1u && w[3] != PSMCT24;
-        if (s.twice && (a != 0u || b < 2u || d != 1u || s.afail)) return refuse(6);
-        const int from_source = (a == 0u) - (b == 0u), from_frame = (a == 1u) - (b == 1u);
-        if (from_frame > 0 && d == 1u) return refuse(6);
-        if (from_frame > 0 && c >= 2u && w[9] > 0x80u) return refuse(6);
-        s.blend = 1;
-        s.equation = from_source < 0 && d != 0u ? 0x800Bu : from_frame < 0 && d != 1u ? 0x800Au : 0x8006u;
-        s.factor = from_frame ? 0x88F9u : d == 1u ? 1u : 0u;
+        if (a == b && d < 2u) { // the source or the frame as it is
+            abe = false;
+            if (d == 1u) s.mask &= 8u;
+        } else {
+            // Cs * Ad + Cd: the alpha in the frame counts up to 2 in steps of 1/128, the blending unit up to 1, so it is added twice.
+            s.twice = c == 1u && w[3] != PSMCT24;
+            const int from_source = (a == 0u) - (b == 0u), from_frame = (a == 1u) - (b == 1u);
+            if (s.twice && (a != 0u || b < 2u || d != 1u || s.afail)) why = 6;
+            if (from_frame > 0 && d == 1u) why = 6;
+            if (from_frame > 0 && c >= 2u && w[9] > 0x80u) why = 6;
+            s.blend = 1;
+            s.equation = from_source < 0 && d != 0u ? 0x800Bu : from_frame < 0 && d != 1u ? 0x800Au : 0x8006u;
+            s.factor = from_frame ? 0x88F9u : d == 1u ? 1u : 0u;
+        }
     }
-    s.flags = flags & ((tme ? 2u | 16u | 8192u | 16384u : 0u) | 4u | 8u | 4096u);
+    if (why >= 0) {
+        if (!g_texture_barrier || (ate && afail && z_write)) return refuse(why);
+        s.feedback = 1;
+        s.blend = s.equation = s.factor = s.twice = s.afail = 0;
+        s.mask = 15;
+    }
+    s.flags = flags & ((tme ? 2u | 16u | 8192u | 16384u : 0u) | 4u | (abe ? 8u : 0u) | 4096u);
+    if (s.feedback) s.flags |= flags & (128u | 256u | 1024u | 2048u);
     if (ate) s.flags |= 64u;
     s.modes = (ate ? modes & 7u : 0u) | (abe ? modes & 0xFF000u : 0u) | (tme ? modes & 0x300000u : 0u);
     s.source = !tme || w[24] == 0xFFFFFFFFu ? 0u : w[24] >= 0x80000000u ? 3u : 1u;
@@ -295,13 +323,99 @@ void explain(const char *why) {
     const std::uint32_t *w = b.setups.data();
     std::fprintf(stderr, "[hw-batch] %s prims %zu kind %u box %d,%d-%d,%d fb %X/%u/%X z %X/%X zte %d zw %d flags %X modes %X mask %X tex %X/%u/%X %ux%u reads %zu setups %zu\n", why, b.prims.size() / kPrimWords, b.prims[1], b.minx, b.miny,
                  b.maxx, b.maxy, b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, b.zte, b.zwrite, w[0], w[7], w[4], w[12], w[13], w[14], 1u << (w[15] & 0xFFu), 1u << (w[15] >> 8), g_batch_reads.size(), b.setups.size() / kSetupWords);
+    if (std::strcmp(why, "drawn") == 0) return;
+    const std::size_t prims = b.prims.size() / kPrimWords;
+    for (std::size_t i = 0; i < b.setups.size() / kSetupWords; ++i) {
+        const std::uint32_t *u = w + i * kSetupWords;
+        std::size_t uses = 0, first = prims;
+        for (std::size_t k = 0; k < prims; ++k)
+            if (b.prims[k * kPrimWords] == i) ++uses, first = std::min(first, k);
+        const std::uint32_t *r = b.prims.data() + (first < prims ? first : 0) * kPrimWords;
+        std::fprintf(stderr, "[hw-setup] %zu uses %zu flags %X abcd %X ztst %u atst %u afail %u aref %X fix %X mask %X tex %X/%u/%X tfx %u cpsm %X | box %u,%u-%u,%u z %X rgba %X uv %.1f,%.1f %.1f,%.1f\n", i, uses, u[0], (u[7] >> 12) & 0xFFu, (u[7] >> 8) & 3u, u[7] & 7u, (u[7] >> 4) & 3u, u[8], u[9], u[4],
+                     u[12], u[13], u[14], (u[7] >> 20) & 3u, u[16], r[2] & 0xFFFFu, r[2] >> 16, r[3] & 0xFFFFu, r[3] >> 16, r[24], r[13], u2f(r[15]) / 16, u2f(r[16]) / 16, u2f(r[18]) / 16, u2f(r[19]) / 16);
+    }
+}
+
+// Sprites that copy one half of the words to the other, or a part of it: strips of eight columns, sixteen apart.
+bool shuffle(std::uint32_t prims) {
+    const Batch &b = g_batch;
+    static const bool off = std::getenv("PS2_NO_STRIPS") != nullptr;
+    if (off || g_shuffle.reads.size() != prims || g_shuffle.writes.size() != prims) return refuse(3);
+    struct Run {
+        Area to, from;
+        std::uint32_t strips, mask;
+    };
+    static std::vector<Run> runs;
+    runs.clear();
+    bool high = true;
+    for (std::uint32_t i = 0; i < prims; ++i) {
+        const std::uint32_t *w = b.setups.data() + b.prims[i * kPrimWords] * kSetupWords, flags = w[0], modes = w[7];
+        const Area &to = g_shuffle.writes[i], &from = g_shuffle.reads[i];
+        // The texel has to arrive as it is: a decal, with bit 15 coming back out of the alpha it became.
+        if ((flags & (4u | 8u | 64u | 128u | 4096u)) || !(flags & 8192u) || ((modes >> 20) & 3u) != 1u || ((modes >> 28) & 2u)) return refuse(3);
+        if ((flags & 512u) && ((modes >> 8) & 3u) != 1u) return refuse(3);
+        if ((w[20] & 0x80u) || !(w[20] & 0x8000u)) return refuse(3);
+        if (to.x1 - to.x0 != 7 || (to.x0 & 7) || from.x1 - from.x0 != 7 || from.y1 - from.y0 != to.y1 - to.y0) return refuse(3);
+        const std::uint32_t mask = ((w[4] >> 3) & 0x1Fu) | (((w[4] >> 11) & 0x1Fu) << 5) | (((w[4] >> 19) & 0x1Fu) << 10) | ((w[4] >> 16) & 0x8000u);
+        high = high && (to.x0 & 8) && (mask & 0xFFu) == 0xFFu;
+        if (!runs.empty()) {
+            Run &r = runs.back();
+            const int step = static_cast<int>(r.strips) * 16;
+            const auto next = [&](const Area &first, const Area &a) { return a.bp == first.bp && a.bw == first.bw && a.psm == first.psm && a.y0 == first.y0 && a.y1 == first.y1 && a.x0 == first.x0 + step; };
+            if (r.mask == mask && next(r.to, to) && next(r.from, from)) {
+                ++r.strips;
+                continue;
+            }
+        }
+        if (runs.size() >= 32) return refuse(3);
+        runs.push_back({to, from, 1, mask});
+    }
+    ++g_batches;
+    explain("drawn");
+    const Range written = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
+    for (const Range &t : g_batch_reads) sync(t, false);
+    sync(written, false);
+    // The highest byte of a word is not part of the depth: its texture stays good.
+    sync(written, true, -1, high ? kColors : kTargets);
+    for (const Run &r : runs) {
+        const std::uint32_t h = static_cast<std::uint32_t>(r.to.y1 - r.to.y0 + 1);
+        g_commands.push_back({kShuffle, r.strips, (h + 7) / 8, push_params({r.to.bp, r.to.bw, r.to.psm, static_cast<std::uint32_t>(r.to.x0), static_cast<std::uint32_t>(r.to.y0), r.mask, h, r.from.bp, r.from.bw, r.from.psm,
+                                                                                static_cast<std::uint32_t>(r.from.x0 - r.to.x0), static_cast<std::uint32_t>(r.from.y0 - r.to.y0)})});
+    }
+    return true;
+}
+
+// Prims that read the frame may only share a draw while they do not touch each other.
+bool split_draws(std::uint32_t prims, const std::vector<State> &states, const std::vector<unsigned char> &skipped, std::vector<unsigned char> &split) {
+    split.assign(prims, 0);
+    std::size_t count = 0;
+    std::uint32_t boxes[32][2], held = 0;
+    for (std::uint32_t i = 0; i < prims; ++i) {
+        const std::uint32_t *rec = g_batch.prims.data() + i * kPrimWords;
+        if (skipped[rec[0]]) continue;
+        if (!states[rec[0]].feedback) {
+            held = 0;
+            continue;
+        }
+        bool touches = !held || held == 32;
+        for (std::uint32_t k = 0; k < held && !touches; ++k)
+            touches = (boxes[k][0] & 0xFFFFu) <= (rec[3] & 0xFFFFu) && (rec[2] & 0xFFFFu) <= (boxes[k][1] & 0xFFFFu) && (boxes[k][0] >> 16) <= (rec[3] >> 16) && (rec[2] >> 16) <= (boxes[k][1] >> 16);
+        if (touches) {
+            held = 0;
+            split[i] = 1;
+            if (++count > kMaxSplits) return false;
+        }
+        boxes[held][0] = rec[2];
+        boxes[held++][1] = rec[3];
+    }
+    return true;
 }
 
 bool batch() {
     Batch &b = g_batch;
     if (!g_on) return false;
     const std::uint32_t prims = static_cast<std::uint32_t>(b.prims.size() / kPrimWords), setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
-    if (g_shuffle.on) return refuse(3);
+    if (g_shuffle.on) return shuffle(prims);
     if (b.fpsm != PSMCT32 && b.fpsm != PSMCT24) return refuse(1);
     bool depth_used = b.zwrite;
     for (std::uint32_t i = 0; i < setups; ++i) depth_used = depth_used || ((b.setups[i * kSetupWords] & 512u) && ((b.setups[i * kSetupWords + 7] >> 8) & 3u) > 1u);
@@ -319,10 +433,11 @@ bool batch() {
     if (depth_used && frame.overlaps(depth.lo, depth.hi)) return refuse(3);
     for (const Range &t : g_batch_reads)
         if (t.overlaps(frame.lo, frame.hi) || (b.zwrite && t.overlaps(depth.lo, depth.hi))) return refuse(3);
-    // Loading and storing a whole frame for a few rectangles costs more than it saves.
-    if (sprites && prims <= 64 && find(false, b.fbp, b.fbw, PSMCT32) < 0) return refuse(8);
+    // Loading and storing a frame for a few small rectangles costs more than it saves.
+    const bool few = sprites && prims <= 64;
+    if (few && (b.maxx - b.minx + 1) * (b.maxy - b.miny + 1) < 4096 && find(false, b.fbp, b.fbw, PSMCT32) < 0) return refuse(8);
     static std::vector<State> states;
-    static std::vector<unsigned char> skipped;
+    static std::vector<unsigned char> skipped, split;
     states.resize(setups);
     skipped.resize(setups);
     int bottom = b.maxy;
@@ -331,8 +446,9 @@ bool batch() {
         if (!state_of(b.setups.data() + i * kSetupWords, states[i], skip)) return false;
         skipped[i] = skip;
         const int last = static_cast<int>(b.setups[i * kSetupWords + 11] >> 16);
-        if (last < 512) bottom = std::max(bottom, last);
+        if (last < 512 && !few) bottom = std::max(bottom, last);
     }
+    if (!split_draws(prims, states, skipped, split)) return refuse(6);
     // Rows of whole pages, so that neighbouring buffers do not overlap.
     int rows = std::min((bottom / 32 + 1) * 32, kSide);
     const auto apart = [&] {
@@ -377,7 +493,7 @@ bool batch() {
     std::uint32_t *to = g_arena.grow(words);
     std::uint32_t at = static_cast<std::uint32_t>(to - g_arena.data());
     const std::uint32_t first_draw = static_cast<std::uint32_t>(g_draws.size());
-    std::uint32_t last_setup = ~0u, last_kind = ~0u;
+    std::uint32_t last_setup = ~0u, last_kind = ~0u, last_block = 0;
     const auto finish = [&] {
         if (g_draws.size() == first_draw) return;
         Draw &d = g_draws.back();
@@ -401,17 +517,19 @@ bool batch() {
     };
     for (std::uint32_t i = 0; i < prims; ++i) {
         const std::uint32_t *rec = b.prims.data() + i * kPrimWords;
-        const std::uint32_t si = rec[0], shape = rec[1], kind = shape == 1 ? 1u : 0u;
+        // A draw sees one block of setups.
+        const std::uint32_t si = rec[0], block = si / kBlockSetups, slot = si % kBlockSetups, shape = rec[1], kind = shape == 1 ? 1u : 0u;
         if (skipped[si]) continue;
-        if (si != last_setup || kind != last_kind) {
+        if (si != last_setup || kind != last_kind || split[i]) {
             State s = states[si];
             s.kind = kind;
-            if (last_setup == ~0u || !(g_draws.back().program < 0 && g_draws.back().state == s)) {
+            if (last_setup == ~0u || split[i] || block != last_block || !(g_draws.back().program < 0 && g_draws.back().state == s)) {
                 finish();
-                g_draws.push_back({s, -1, (s.flags & 64u) ? 1 : 0, at, 0, uniforms});
+                g_draws.push_back({s, -1, (s.flags & 64u) && !s.feedback ? 1 : 0, at, 0, uniforms + block * (kBlockSetups / 2)});
             }
             last_setup = si;
             last_kind = kind;
+            last_block = block;
         }
         Draw &d = g_draws.back();
         const std::uint32_t zmax = b.setups[si * kSetupWords + 23];
@@ -446,7 +564,7 @@ bool batch() {
                     const float a = u2f(rec[15 + k]);
                     to[4 + k] = f2u(line ? a + (u2f(rec[18 + k]) - a) * t : a);
                 }
-                to[7] = (line && end ? (rec[11] >> 8) & 0xFFu : rec[11] & 0xFFu) | (si << 8);
+                to[7] = (line && end ? (rec[11] >> 8) & 0xFFu : rec[11] & 0xFFu) | (slot << 8);
                 to += kTriangleWords;
             }
             d.vertices += 6;
@@ -461,7 +579,7 @@ bool batch() {
                 to[2] = f2u(static_cast<float>(depth_at) * kDepthScale);
                 to[3] = rec[12 + v];
                 std::memcpy(to + 4, rec + 15 + v * 3, 12);
-                to[7] = ((rec[11] >> (8 * v)) & 0xFFu) | (si << 8);
+                to[7] = ((rec[11] >> (8 * v)) & 0xFFu) | (slot << 8);
             }
             d.vertices += 3;
             at += kTriangleWords * 3;
@@ -476,7 +594,7 @@ bool batch() {
                 to[4] = rec[15];
                 to[5] = rec[16];
                 to[6] = rec[20]; // the second vertex holds q and the fog
-                to[7] = ((rec[11] >> 8) & 0xFFu) | (si << 8);
+                to[7] = ((rec[11] >> 8) & 0xFFu) | (slot << 8);
                 to[8] = rec[18];
                 to[9] = rec[19];
                 std::memcpy(to + 10, rec + 4, 16);
@@ -555,14 +673,13 @@ void run(const Command &c) {
         return;
     }
     pBindFramebuffer(0x8D40, g_frames[c.variant][c.work]);
-    gl::pBindBufferRange(gl::kUniform, 3, g_params->id, static_cast<std::ptrdiff_t>(c.param) * kParamStride, kUniformBytes);
     static const bool build_now = std::getenv("PS2_BUILD_SHADERS") != nullptr;
     const State *before = nullptr;
     gl::Id bound = 0;
     for (std::uint32_t i = 0; i < c.y; ++i) {
         const Draw &d = g_draws[c.x + i];
         const State &s = d.state;
-        gl::Id program = g_general[s.kind][s.blend];
+        gl::Id program = g_general[s.kind][s.feedback ? 2 : s.blend];
         if (d.program >= 0 && g_options.fast_shaders) {
             Program &p = g_list[static_cast<std::size_t>(d.program)];
             if (build_now && !p.id && !p.failed) p.failed = !(p.id = build(p.key, p.key[4], p.key[0] & 8u));
@@ -570,7 +687,17 @@ void run(const Command &c) {
         }
         if (program != bound) gl::pUseProgram(program);
         bound = program;
-        pUniform1i(0, d.fail);
+        if (!before || g_draws[c.x + i - 1].setups != d.setups) gl::pBindBufferRange(gl::kUniform, 3, g_params->id, static_cast<std::ptrdiff_t>(d.setups) * kParamStride, kUniformBytes);
+        if (s.feedback) {
+            if (!before || !before->feedback) {
+                pActiveTexture(0x84C2);
+                pBindTexture(0x0DE1, g_targets[c.variant].texture);
+                pActiveTexture(0x84C0);
+            }
+            g_texture_barrier();
+        } else {
+            pUniform1i(0, d.fail);
+        }
         if (!before || before->kind != s.kind) gl::pBindVertexArray(g_vaos[s.kind]);
         pBindVertexBuffer(0, g_data->id, static_cast<std::ptrdiff_t>(d.offset) * 4, static_cast<int>((s.kind ? kSpriteWords : kTriangleWords) * 4));
         if (!before || before->depth_func != s.depth_func) {
@@ -607,14 +734,14 @@ void build_known() {
     const auto start = std::chrono::steady_clock::now();
     const auto add = [](const std::uint32_t *key) {
         State s;
-        s.flags = key[0], s.modes = key[1], s.tpsm = key[2], s.source = key[3], s.kind = key[4];
+        s.flags = key[0], s.modes = key[1], s.tpsm = key[2], s.source = key[3], s.kind = key[4] & 1u, s.feedback = key[4] >> 1;
         if (g_list.size() < kMaxPrograms) g_list[static_cast<std::size_t>(program_index(s, 0))].listed = true;
     };
     for (const auto &key : kKnown) add(key);
     if (std::FILE *f = list_path().empty() ? nullptr : std::fopen(list_path().c_str(), "r")) {
         std::uint32_t key[5];
         while (std::fscanf(f, "%x %x %x %x %x", key, key + 1, key + 2, key + 3, key + 4) == 5)
-            if (key[4] < 2) add(key);
+            if (key[4] < 4) add(key);
         std::fclose(f);
     }
     std::size_t built = 0;
@@ -638,6 +765,15 @@ void note() {
         ++listed;
     }
     if (f) std::fclose(f);
+}
+
+void report() {
+    if (!g_on) return;
+    std::fprintf(stderr, "[hw-left] tiles left to compute:");
+    for (int i = 0; i < 13; ++i)
+        if (g_left[i]) std::fprintf(stderr, " %s %llu", i < 12 ? kReasons[i] : "none", static_cast<unsigned long long>(g_left[i]));
+    std::fprintf(stderr, "\n");
+    std::fill(std::begin(g_left), std::end(g_left), 0ull);
 }
 
 void stats() {

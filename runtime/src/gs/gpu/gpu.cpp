@@ -35,8 +35,8 @@ namespace ps2::gs::gpu {
 namespace {
 
 #ifdef PS2_GL
-enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kHwStore, kHwLoad, kHwDraw, kPipelines };
-const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode", "hw_store", "hw_load", "hw_draw"};
+enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kUploadPages, kShuffle, kHwStore, kHwLoad, kHwDraw, kPipelines };
+const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode", "upload_pages", "shuffle", "hw_store", "hw_load", "hw_draw"};
 #else
 enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kPipelines };
 const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode"};
@@ -194,6 +194,7 @@ struct PreOp {
     std::uint32_t rec[12] = {};
     Range range;
     std::uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0, image = 0;
+    std::uint32_t pages = 0; // across, if the data is in the layout of the memory
 };
 
 bool uploads_overlap(const PreOp &a, const PreOp &b) {
@@ -283,11 +284,15 @@ struct CacheEntry {
     std::uint32_t offset, words;
     std::size_t bytes;
     std::uint64_t used;
+    std::uint32_t pages; // across, if the GPU has it in the layout of the memory
 };
 
 WGPUBuffer g_cache = nullptr;
 std::vector<std::uint32_t> g_cache_copy;
 std::deque<CacheEntry> g_cache_ring;
+#ifdef PS2_GL
+std::vector<std::uint32_t> g_swizzle;
+#endif
 std::unordered_multimap<std::uint64_t, CacheEntry *> g_cache_index;
 std::unordered_map<std::uint64_t, std::uint32_t> g_cache_seen;
 std::uint32_t g_cache_head = 0;
@@ -311,11 +316,11 @@ std::uint64_t content_key(const std::uint8_t *p, std::size_t n) {
     return h;
 }
 
-bool cache_find(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset) {
+bool cache_find(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset, std::uint32_t pages = 0) {
     const auto [first, last] = g_cache_index.equal_range(key);
     for (auto it = first; it != last; ++it) {
         CacheEntry &e = *it->second;
-        if (e.bytes != n || std::memcmp(g_cache_copy.data() + e.offset, bytes, n) != 0) continue;
+        if (e.bytes != n || e.pages != pages || std::memcmp(g_cache_copy.data() + e.offset, bytes, n) != 0) continue;
         e.used = g_serial;
         offset = e.offset;
         return true;
@@ -323,8 +328,11 @@ bool cache_find(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std
     return false;
 }
 
-bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset) {
-    const auto words = static_cast<std::uint32_t>((n + 3) / 4 + 1);
+bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset, std::uint32_t pages = 0) {
+    auto words = static_cast<std::uint32_t>((n + 3) / 4 + 1);
+    // Images whose last pages are not full take whole ones all the same.
+    const std::uint32_t whole = pages ? (static_cast<std::uint32_t>(n / 4) + pages * 2048 - 1) / (pages * 2048) * pages * 2048 : 0;
+    words = std::max(words, whole);
     if (words > kCacheWords / 4) return false;
     const auto evict_front = [] {
         CacheEntry &front = g_cache_ring.front();
@@ -350,8 +358,23 @@ bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, s
     to[words - 1] = 0;
     to[words - 2] = 0;
     std::memcpy(to, bytes, n);
-    wgpuQueueWriteBuffer(g_queue, g_cache, static_cast<std::uint64_t>(offset) * 4, to, static_cast<std::uint64_t>(words) * 4);
-    g_cache_ring.push_back({key, offset, words, n, g_serial});
+    const std::uint32_t *image = to;
+#ifdef PS2_GL
+    static std::vector<std::uint32_t> laid;
+    if (pages) {
+        laid.assign(words, 0);
+        const std::uint32_t across = pages * 64, rows = static_cast<std::uint32_t>(n / 4) / across;
+        for (std::uint32_t y = 0; y < rows; ++y)
+            for (std::uint32_t p = 0; p < pages; ++p) {
+                const std::uint32_t *from = to + y * across + p * 64, *place = g_swizzle.data() + (y & 31u) * 64;
+                std::uint32_t *page = laid.data() + ((y / 32) * pages + p) * 2048;
+                for (std::uint32_t x = 0; x < 64; ++x) page[place[x] >> 2] = from[x];
+            }
+        image = laid.data();
+    }
+#endif
+    wgpuQueueWriteBuffer(g_queue, g_cache, static_cast<std::uint64_t>(offset) * 4, image, static_cast<std::uint64_t>(words) * 4);
+    g_cache_ring.push_back({key, offset, words, n, g_serial, pages});
     g_cache_index.emplace(key, &g_cache_ring.back());
     g_cache_head += words;
     return true;
@@ -951,6 +974,7 @@ void time_kind(int kind, GpuTimes::Trial trial = {-1, false, 0}) {
     t.kinds.push_back(kind);
 }
 
+namespace hw { void report(); }
 void after_screen() {
     GpuTimes &t = g_times;
     if (!t.gen) return;
@@ -998,6 +1022,7 @@ void after_screen() {
     t.trials.clear();
     t.stamped = 0;
     std::fill(std::begin(t.commands), std::end(t.commands), 0u);
+    hw::report();
     std::fill(std::begin(t.groups), std::end(t.groups), 0u);
     t.special = 0;
     t.submit_ms = t.wait_ms = t.data_ms = t.commands_ms = t.flush_ms = t.swap_ms = t.read_ms = t.midway_ms = t.blit_ms = t.longest_ms = 0;
@@ -1021,7 +1046,6 @@ struct Shuffle {
     std::vector<std::uint64_t> read_bits, write_bits;
     std::size_t applied = 0;
 } g_shuffle;
-std::vector<std::uint32_t> g_swizzle;
 
 #include "hardware.inc"
 
@@ -1213,6 +1237,9 @@ void compute_batch(std::uint32_t prims) {
     snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run);
     const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run});
     note_raster(prims, tiles, total, snapshot);
+#ifdef PS2_GL
+    if (hw::g_on) hw::g_left[hw::g_why] += tiles;
+#endif
     g_commands.push_back({kRaster, std::min(tiles, 1024u), (tiles + 1023) / 1024, param});
 #ifdef PS2_GL
     g_commands.back().work = tiles + total;
@@ -1295,18 +1322,51 @@ void emit_pre() {
             continue;
         }
 #endif
-        std::uint32_t *records = g_arena.grow(count * 12u);
+#ifdef PS2_GL
+        std::uint32_t whole = 0, chunks = 0;
+        const auto rows_of = [](const PreOp &op) { return op.rec[7] / op.rec[5]; };
+        for (std::size_t k = i; k < j; ++k)
+            if (g_pre[k].pages) ++whole, chunks += g_pre[k].rec[7] / 512u;
+        if (whole) {
+            std::uint32_t *to = g_arena.grow(chunks * 2u);
+            const std::uint32_t at = static_cast<std::uint32_t>(to - g_arena.data());
+            for (std::size_t k = i; k < j; ++k) {
+                const PreOp &op = g_pre[k];
+                for (std::uint32_t row = 0; op.pages && row < rows_of(op); row += 32)
+                    for (std::uint32_t p = 0; p < op.pages; ++p)
+                        for (std::uint32_t chunk = 0; chunk < 4; ++chunk) {
+                            // The upper half of a page is its first and third quarter.
+                            if ((chunk & 1u) && row + 16 >= rows_of(op)) continue;
+                            const std::uint32_t place = ((row / 32) * op.pages + p) * 2048 + chunk * 512;
+                            *to++ = op.rec[0] * 64 + place;
+                            *to++ = op.rec[8] + place;
+                        }
+            }
+            dispatch_linear(kUploadPages, chunks * 512, push_params({at, chunks * 512}));
+        }
+        const std::uint32_t rest = count - whole;
+        if (!rest) {
+            i = j;
+            continue;
+        }
+#else
+        const std::uint32_t rest = count;
+#endif
+        std::uint32_t *records = g_arena.grow(rest * 12u);
         const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
         std::uint32_t total = 0;
+        std::uint32_t *record = records;
         for (std::size_t k = i; k < j; ++k) {
-            std::memcpy(records + (k - i) * 12, g_pre[k].rec, sizeof g_pre[k].rec);
+            if (g_pre[k].pages) continue;
+            std::memcpy(record, g_pre[k].rec, sizeof g_pre[k].rec);
             if (!clut) {
-                records[(k - i) * 12 + 11] = total;
+                record[11] = total;
                 total += g_pre[k].rec[7];
             }
+            record += 12;
         }
-        if (clut) g_commands.push_back({kLoadClut, 1, 1, push_params({offset, count})});
-        else dispatch_linear(kUpload, total, push_params({offset, count, total}));
+        if (clut) g_commands.push_back({kLoadClut, 1, 1, push_params({offset, rest})});
+        else dispatch_linear(kUpload, total, push_params({offset, rest, total}));
         i = j;
     }
     g_pre.clear();
@@ -1340,7 +1400,7 @@ void emit_all() {
 bool stream_upload(const PreOp &op, bool whole) {
     static const bool off = std::getenv("PS2_NO_STREAM") != nullptr;
     Batch &b = g_batch;
-    if (off || op.clut || !whole || b.prims.empty() || op.rec[2] != PSMCT32 || op.rec[3] || op.rec[4] || op.rec[9]) return false;
+    if (off || op.clut || op.pages || !whole || b.prims.empty() || op.rec[2] != PSMCT32 || op.rec[3] || op.rec[4] || op.rec[9]) return false;
     batch_ranges();
     if (b.fb_range.overlaps(op.range.lo, op.range.hi) || (b.zte && b.z_range.overlaps(op.range.lo, op.range.hi))) return false;
     if (g_stream.active) {
@@ -1395,21 +1455,29 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     PreOp op;
     const auto n = static_cast<std::size_t>((used + 7) / 8);
     std::uint32_t offset = 0, source = 0;
+    std::uint32_t across = 0;
+#ifdef PS2_GL
+    // Textures of 4 and 8 bits usually come as 32-bit images over whole pages: those only have to be copied.
+    static const bool no_pages = std::getenv("PS2_NO_PAGES") != nullptr;
+    if (!no_pages && g_samples == 1 && im.dpsm == PSMCT32 && im.dbw && im.rrw == im.dbw * 64 && !(im.dbp & 31u) && !im.dsax && !im.dsay && !im.done && !lead_bits && pixels == im.total && pixels % (im.rrw * 16) == 0 &&
+        n == static_cast<std::size_t>(pixels) * 4)
+        across = im.dbw;
+#endif
     if (n >= kCacheMinBytes) {
-        const std::uint64_t key = content_key(bytes, n);
-        bool cached = cache_find(key, bytes, n, offset);
+        const std::uint64_t key = content_key(bytes, n) ^ (across * 0x9E3779B97F4A7C15ull);
+        bool cached = cache_find(key, bytes, n, offset, across);
         if (!cached && ++g_cache_seen[key] >= 2) {
-            cached = cache_insert(key, bytes, n, offset);
+            cached = cache_insert(key, bytes, n, offset, across);
             // The ring cannot evict its oldest entry while the pending submit reads it. A texture drawn every frame
             // is read again before the next insert, so without a submit here the cache would take nothing new
             // once it wraps, and every upload from then on goes through the per-submit buffer.
             if (!cached && !g_cache_ring.empty() && g_cache_ring.front().used == g_serial) {
                 emit_all();
                 submit({});
-                cached = cache_insert(key, bytes, n, offset);
+                cached = cache_insert(key, bytes, n, offset, across);
             }
         }
-        if (cached) source = 0x80000000u;
+        if (cached) source = 0x80000000u, op.pages = across;
         if (g_cache_seen.size() > 65536) g_cache_seen.clear();
     }
     if (!source) offset = arena_append(bytes, n);
