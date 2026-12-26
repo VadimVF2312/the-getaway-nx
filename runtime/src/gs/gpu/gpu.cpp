@@ -1466,7 +1466,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
 #ifdef PS2_GL
     // Textures of 4 and 8 bits usually come as 32-bit images over whole pages: those only have to be copied.
     static const bool no_pages = std::getenv("PS2_NO_PAGES") != nullptr;
-    if (!no_pages && g_samples == 1 && im.dpsm == PSMCT32 && im.dbw && im.rrw == im.dbw * 64 && !(im.dbp & 31u) && !im.dsax && !im.dsay && !im.done && !lead_bits && pixels == im.total && pixels % (im.rrw * 16) == 0 &&
+    if (!no_pages && im.dpsm == PSMCT32 && im.dbw && im.rrw == im.dbw * 64 && !(im.dbp & 31u) && !im.dsax && !im.dsay && !im.done && !lead_bits && pixels == im.total && pixels % (im.rrw * 16) == 0 &&
         n == static_cast<std::size_t>(pixels) * 4)
         across = im.dbw;
 #endif
@@ -1776,19 +1776,21 @@ void submit(WGPUTextureView present_view = nullptr) {
 #else
 
 // The game letterboxes its 16:9 view into a 4:3 frame, so in widescreen the bars are cut off and
-// the view covers the whole output. The main menu and the loading sign are drawn in the lower
-// bar though: while there is anything in the bars, the whole frame is shown.
+// the view covers the whole output. Menus, subtitles and the loading sign are drawn in the bars though:
+// while there is something in them, it is put over the edge of the view. Pictures that fill the bars are shown whole,
+// and for menus the view moves down to where their text is.
+// With the game's own 16:9 setting its whole frame is the 16:9 picture, bars and all: nothing is cut off then.
 gl::Id g_bars = 0;
 WGPUBuffer g_lit[3] = {};
 const volatile std::uint32_t *g_lit_seen[3] = {}; // the same buffers, mapped for good when the driver can
-std::uint32_t g_bars_hold = 0;
+std::uint32_t g_bars_hold = 0, g_text_hold = 0, g_menu_hold = 0;
 
-bool wide_view() { return g_options.widescreen && !g_bars_hold; }
+bool wide_view() { return g_options.game_wide || (g_options.widescreen && !g_bars_hold); }
 
 void look_at_bars() {
     static gl::Sync counted[3] = {};
     static std::uint32_t asked = 0, answered = 0;
-    if (!g_options.widescreen || !g_bars) return;
+    if (!g_options.widescreen || g_options.game_wide || !g_bars) return;
     // Mapping a buffer makes the driver wait for all the work sent so far, even for a buffer finished long ago. So the counts
     // stay mapped, and only a finished one is read.
     while (answered != asked) {
@@ -1804,8 +1806,15 @@ void look_at_bars() {
             if (p) std::memcpy(&lit, p, 4);
             else lit = *g_lit_seen[slot];
             wgpuBufferUnmap(ready);
-            if (lit > 24) g_bars_hold = 90;
+            const std::uint32_t black = lit >> 19;
+            lit &= (1u << 19) - 1u;
+            const std::uint32_t area = g_last_width * g_sx * (g_last_height * g_sy * 23u / 200u) * 2u;
+            if (lit > area / 4) g_bars_hold = 60;
             else if (g_bars_hold) --g_bars_hold;
+            if (lit > 24) g_text_hold = 30;
+            else if (g_text_hold) --g_text_hold;
+            if (lit > 24 && black > g_last_width * g_sx * 3u) g_menu_hold = 30;
+            else if (g_menu_hold) --g_menu_hold;
         }
     }
     if (asked - answered == 3) return;
@@ -3048,9 +3057,11 @@ bool present(const DisplaySource &src, bool behind) {
 #ifdef PS2_GL
     std::uint32_t gl_blit[12] = {};
     std::memcpy(gl_blit, blit, sizeof blit);
-    const float crop = g_view_wide ? 0.75f : 1.0f, top = (1.0f - crop) * 0.5f;
+    const bool cut = g_view_wide && !g_options.game_wide;
+    const float crop = cut ? 0.75f : 1.0f, top = cut && g_menu_hold ? 0.25f : (1.0f - crop) * 0.5f;
     std::memcpy(gl_blit + 8, &top, 4);
     std::memcpy(gl_blit + 9, &crop, 4);
+    gl_blit[10] = cut && g_text_hold && !g_menu_hold ? 1u : 0u;
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, gl_blit, sizeof gl_blit);
 #else
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);

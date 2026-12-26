@@ -13,17 +13,16 @@ constexpr const char *kDefaults =
     "# The Getaway - settings. Restart the game after a change.\n"
     "\n"
     "# Resolution the 3D picture is drawn at: x1, x1.5 or x2.\n"
-    "#   x1    the PlayStation 2 resolution, the fastest\n"
-    "#   x1.5  twice the detail across, about twice the work for the GPU\n"
-    "#   x2    twice the detail both ways, about four times the work\n"
-    "render_scale = x1\n"
+    "#   x1    the PlayStation 2 resolution (640x448), the least work for the GPU\n"
+    "#   x1.5  twice the detail across\n"
+    "#   x2    twice the detail both ways, sharp at 1280x720\n"
+    "render_scale = x2\n"
     "\n"
     "# on:  the 16:9 picture fills the 1280x720 screen\n"
     "# off: the original 4:3 frame with its black bars\n"
     "widescreen = on\n"
     "\n"
-    "# gpu:      the fastest; small differences from the PlayStation 2 picture are possible. Needs render_scale x1,\n"
-    "#           at other scales the picture is drawn as with exact\n"
+    "# gpu:      the fastest; small differences from the PlayStation 2 picture are possible\n"
     "# exact:    every pixel as the PlayStation 2 draws it, much slower\n"
     "# software: very slow, for comparison only; always x1\n"
     "renderer = gpu\n"
@@ -78,8 +77,31 @@ void set_option(const std::string &key, std::string value) {
 
 }
 
+// Files from the time when the fast renderer only knew x1 move on to x2, once: the note about it goes too.
+void renew(const std::string &path) {
+    std::string text;
+    if (std::FILE *f = std::fopen(path.c_str(), "rb")) {
+        char part[1024];
+        for (std::size_t n; (n = std::fread(part, 1, sizeof part, f)) > 0;) text.append(part, n);
+        std::fclose(f);
+    }
+    const std::string note = " Needs render_scale x1,", rest = "#           at other scales the picture is drawn as with exact", scale = "render_scale = x1";
+    const std::size_t at = text.find(note);
+    if (at == std::string::npos) return;
+    text.erase(at, note.size());
+    if (const std::size_t line = text.find(rest); line != std::string::npos) text.erase(line, std::min(text.find('\n', line), text.size() - 1) + 1 - line);
+    if (const std::size_t value = text.find(scale); value != std::string::npos && !std::isdigit(static_cast<unsigned char>(text[value + scale.size()])) && text[value + scale.size()] != '.')
+        text.replace(value, scale.size(), "render_scale = x2");
+    if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fclose(f);
+        std::fprintf(stderr, "[settings] the file is from an older version: render_scale x1 became x2\n");
+    }
+}
+
 void load_settings(const std::string &path) {
     ps2::g_options.widescreen = true;
+    renew(path);
     if (std::FILE *f = std::fopen(path.c_str(), "rb")) {
         char line[512];
         while (std::fgets(line, sizeof line, f)) {

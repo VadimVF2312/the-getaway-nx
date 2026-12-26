@@ -173,8 +173,15 @@ void limit_frames() {
     for (std::uint32_t i = 0; i < 16; ++i) st8(kHistory + i, static_cast<std::uint8_t>(g_options.frame_interval));
 }
 
+// The game's own aspect ratio setting. It starts as the console's (kernel.cpp); its options menu and saves change it.
+void watch_aspect() {
+    constexpr std::uint32_t kWide = 0x392720;
+    g_options.game_wide = ld8(kWide) == 1;
+}
+
 void vblank() {
     ++g_frames;
+    watch_aspect();
     limit_frames();
     time_frames();
     apply_presses();

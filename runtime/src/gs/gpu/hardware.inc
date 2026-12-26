@@ -117,7 +117,7 @@ gl::Id build(const std::uint32_t *key, std::uint32_t kind, bool blended) {
 }
 
 bool open() {
-    if (g_samples != 1 || gl::g_es) return false;
+    if (gl::g_es) return false;
 #define X(result, name, args) \
     p##name = reinterpret_cast<result(*) args>(g_options.gl_proc("gl" #name)); \
     if (!p##name) { std::fprintf(stderr, "[hw] missing gl" #name "\n"); return false; }
@@ -144,7 +144,7 @@ bool open() {
     for (int i = 0; i < kTargets; ++i) {
         pGenTextures(1, &g_targets[i].texture);
         pBindTexture(0x0DE1, g_targets[i].texture);
-        pTexStorage2D(0x0DE1, 1, i < kColors ? 0x8058 : 0x8CAC, kSide, kSide); // RGBA8, DEPTH_COMPONENT32F
+        pTexStorage2D(0x0DE1, 1, i < kColors ? 0x8058 : 0x8CAC, kSide * static_cast<int>(g_sx), kSide * static_cast<int>(g_sy)); // RGBA8, DEPTH_COMPONENT32F
         pTexParameteri(0x0DE1, 0x2801, 0x2600);
         pTexParameteri(0x0DE1, 0x2800, 0x2600);
     }
@@ -197,7 +197,7 @@ void store(int index) {
     Target &t = g_targets[index];
     if (t.x1 < t.x0) return;
     const std::uint32_t w = static_cast<std::uint32_t>(t.x1 - t.x0 + 1), h = static_cast<std::uint32_t>(t.y1 - t.y0 + 1);
-    Command c{kHwStore, (w + 7) / 8, (h + 7) / 8, push_params({t.bp, t.bw, t.psm, static_cast<std::uint32_t>(t.x0), static_cast<std::uint32_t>(t.y0), w, h, index >= kColors ? 1u : 0u})};
+    Command c{kHwStore, (w * g_sx + 7) / 8, (h * g_sy + 7) / 8, push_params({t.bp, t.bw, t.psm, static_cast<std::uint32_t>(t.x0), static_cast<std::uint32_t>(t.y0), w, h, index >= kColors ? 1u : 0u})};
     c.variant = index;
     g_commands.push_back(c);
     t.x0 = t.y0 = 0;
@@ -431,8 +431,11 @@ bool batch() {
     }
     const Range frame = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), depth = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
     if (depth_used && frame.overlaps(depth.lo, depth.hi)) return refuse(3);
+    // Prims that read the frame or the depth they are drawn to (blurs) want it as it was before the batch. The textures being
+    // drawn to are apart from the memory, so once they are stored (sync below) the memory is that copy.
+    static const bool no_reread = std::getenv("PS2_NO_REREAD") != nullptr;
     for (const Range &t : g_batch_reads)
-        if (t.overlaps(frame.lo, frame.hi) || (b.zwrite && t.overlaps(depth.lo, depth.hi))) return refuse(3);
+        if (no_reread && (t.overlaps(frame.lo, frame.hi) || (b.zwrite && t.overlaps(depth.lo, depth.hi)))) return refuse(3);
     // Loading and storing a frame for a few small rectangles costs more than it saves.
     const bool few = sprites && prims <= 64;
     if (few && (b.maxx - b.minx + 1) * (b.maxy - b.miny + 1) < 4096 && find(false, b.fbp, b.fbw, PSMCT32) < 0) return refuse(8);
@@ -556,8 +559,9 @@ bool batch() {
                     y = py + shift;
                 }
                 const double depth_at = std::clamp(static_cast<double>(rec[24]) + (line ? static_cast<double>(u2f(rec[25])) * static_cast<double>(t) : 0.0), 0.0, static_cast<double>(zmax));
-                to[0] = f2u(x + 0.5f);
-                to[1] = f2u(y + 0.5f);
+                // The quad covers whole pixels, so it stays where it is when the shader moves to the first sample.
+                to[0] = f2u(x + 1.0f - 0.5f / static_cast<float>(g_sx));
+                to[1] = f2u(y + 1.0f - 0.5f / static_cast<float>(g_sy));
                 to[2] = f2u(static_cast<float>(depth_at) * kDepthScale);
                 to[3] = line && end ? rec[13] : rec[12];
                 for (int k = 0; k < 3; ++k) {
@@ -621,7 +625,7 @@ void enter() {
     pEnable(0x0C11);  // scissor
     pEnable(0x864F);  // depth clamp
     pClipControl(0x8CA1, 0x935F); // depth from 0 to 1
-    gl::pViewport(0, 0, 2048, 2048);
+    gl::pViewport(0, 0, 2048 * static_cast<int>(g_sx), 2048 * static_cast<int>(g_sy));
     pActiveTexture(0x84C1);
     pBindTexture(0x8C2A, g_decoded_view);
     pActiveTexture(0x84C0);
@@ -668,7 +672,7 @@ void run(const Command &c) {
         else gl::pDisable(0x0B71);
         pDepthFunc(0x207);
         pDepthMask(1);
-        pScissor(0, static_cast<int>(c.work), static_cast<int>(c.x), static_cast<int>(c.y - c.work));
+        pScissor(0, static_cast<int>(c.work * g_sy), static_cast<int>(c.x * g_sx), static_cast<int>((c.y - c.work) * g_sy));
         gl::pDrawArrays(4, 0, 3);
         return;
     }
@@ -721,7 +725,8 @@ void run(const Command &c) {
         }
         if (!before || before->scissor_x != s.scissor_x || before->scissor_y != s.scissor_y) {
             const int x0 = static_cast<int>(s.scissor_x & 0xFFFFu), x1 = static_cast<int>(s.scissor_x >> 16), y0 = static_cast<int>(s.scissor_y & 0xFFFFu), y1 = static_cast<int>(s.scissor_y >> 16);
-            pScissor(x0, y0, std::max(x1 - x0 + 1, 0), std::max(y1 - y0 + 1, 0));
+            const int across = static_cast<int>(g_sx), down = static_cast<int>(g_sy);
+            pScissor(x0 * across, y0 * down, std::max(x1 - x0 + 1, 0) * across, std::max(y1 - y0 + 1, 0) * down);
         }
         gl::pDrawArrays(4, 0, static_cast<int>(d.vertices));
         before = &s;

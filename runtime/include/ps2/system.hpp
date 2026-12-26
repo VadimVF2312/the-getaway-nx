@@ -42,6 +42,8 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    // Set while the game itself draws for a 16:9 screen: its whole frame is then the picture, squeezed to 4:3.
+    bool game_wide = false;
     // Samples the GPU renderer keeps for each pixel, across and down.
     std::uint32_t samples_x = 1, samples_y = 1;
     bool software = false;

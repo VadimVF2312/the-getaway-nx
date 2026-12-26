@@ -135,7 +135,8 @@ void main() {
     uint i = linear_id();
     if (i >= prm(1u)) return;
     uint at = prm(0u) + (i >> 9u) * 2u, k = i & 511u;
-    vram[(data[at] + k) & 0xFFFFFu] = cache[data[at + 1u] + k];
+    uint word = ((data[at] + k) & 0xFFFFFu) * uint(SN), value = cache[data[at + 1u] + k];
+    for (uint n = 0u; n < uint(SN); ++n) vram[word + n] = value;
 }
 #endif
 
@@ -147,9 +148,12 @@ void main() {
     if (row >= prm(6u)) return;
     uint y = prm(4u) + row;
     Loc to = locate(prm(2u), prm(0u), prm(1u), x, y);
-    uint value = load_at(locate(prm(9u), prm(7u), prm(8u), uint(int(x) + int(prm(10u))), uint(int(y) + int(prm(11u)))), 0u);
+    Loc from = locate(prm(9u), prm(7u), prm(8u), uint(int(x) + int(prm(10u))), uint(int(y) + int(prm(11u))));
     uint change = (~prm(5u) & 0xFFFFu) << to.shift; // the other half of the word is nobody's to write
-    vram[to.word] = (vram[to.word] & ~change) | ((value << to.shift) & change);
+    for (uint n = 0u; n < uint(SN); ++n) {
+        uint word = to.word * uint(SN) + n;
+        vram[word] = (vram[word] & ~change) | ((load_at(from, n) << to.shift) & change);
+    }
 }
 #endif
 
@@ -648,7 +652,11 @@ void main() {
     v_end = a_end;
     v_span = a_span;
 #endif
-    gl_Position = vec4(a_position.xy / 1024.0 - 1.0, a_position.z, 1.0);
+    vec2 at = a_position.xy;
+#ifndef K_SPRITE
+    at += 0.5 / vec2(float(SX), float(SY)) - 0.5; // the first sample of a pixel is where the GS looks
+#endif
+    gl_Position = vec4(at / 1024.0 - 1.0, a_position.z, 1.0);
 }
 #endif
 
@@ -675,17 +683,27 @@ layout(location = 0, index = 1) out vec4 o_factor;
 void main() {
     load_setup(v_setup * 8u);
     vec4 tex = v_tex;
+    ivec2 spot = ivec2(gl_FragCoord.xy), pixel = spot / ivec2(SX, SY);
+    uint k = uint((spot.y % SY) * SX + spot.x % SX);
 #ifdef K_FEEDBACK
-    uvec4 dst = uvec4(texelFetch(frame_now, ivec2(gl_FragCoord.xy), 0) * 255.0 + 0.5);
+    uvec4 dst = uvec4(texelFetch(frame_now, spot, 0) * 255.0 + 0.5);
     uint dst_alpha = s_fpsm == 0x01u ? 0x80u : dst.a;
     if (has(F_DATE) && (dst_alpha >= 0x80u) != has(F_DATM)) discard;
-    uint scanmsk = mode(28u, 2u), line = uint(gl_FragCoord.y) & 1u;
+    uint scanmsk = mode(28u, 2u), line = uint(pixel.y) & 1u;
     if ((scanmsk == 2u && line == 0u) || (scanmsk == 3u && line != 0u)) discard;
 #endif
 #ifdef K_SPRITE
     if (has(F_TME)) {
-        vec2 d = v_end.xy - v_tex.xy, p = floor(gl_FragCoord.xy);
-        // Same sample positions as the compute rasterizer at one sample a pixel.
+        vec2 d = v_end.xy - v_tex.xy, p = vec2(pixel);
+        // Same sample positions as the compute rasterizer.
+#if SX * SY > 1
+        bool direct = TPSM <= 0x02u || TPSM == 0x0Au || TPSM >= 0x30u;
+        bool point = !has(F_BILINEAR) || direct;
+        vec2 texels = abs(has(F_FST) ? d / 16.0 : d / (v_tex.z == 0.0 ? 1.0 : v_tex.z) * vec2(float(1u << s_tw), float(1u << s_th)));
+        vec2 inside = vec2(spot % ivec2(SX, SY)) / vec2(float(SX), float(SY));
+        if (!(point && texels.x >= abs(v_span.x) * 0.999)) p.x += inside.x;
+        if (!(point && texels.y >= abs(v_span.y) * 0.999)) p.y += inside.y;
+#endif
         vec2 t = vec2(v_span.x != 0.0 ? (p.x - v_end.z) / v_span.x : 0.0, v_span.y != 0.0 ? (p.y - v_end.w) / v_span.y : 0.0);
         tex.xy += d * t;
     }
@@ -695,7 +713,7 @@ void main() {
         vec2 uv;
         if (has(F_FST)) uv = tex.xy / 16.0;
         else uv = tex.xy / (tex.z == 0.0 ? 1.0 : tex.z) * vec2(float(1u << s_tw), float(1u << s_th));
-        ivec4 t = sample_texture(uv.x, uv.y, 0u);
+        ivec4 t = sample_texture(uv.x, uv.y, k);
         uint tfx = mode(20u, 2u);
         int a = c.a;
         if (tfx == 1u) c.rgb = t.rgb;
@@ -770,7 +788,8 @@ void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2
 #ifdef ENTRY_hw_load
 layout(location = 0) out vec4 o_color;
 void main() {
-    uint raw = load_at(locate(prm(2u), prm(0u), prm(1u), uint(gl_FragCoord.x), uint(gl_FragCoord.y)), 0u);
+    uvec2 at = uvec2(gl_FragCoord.xy), grid = uvec2(SX, SY), in_pixel = at % grid;
+    uint raw = load_at(locate(prm(2u), prm(0u), prm(1u), at.x / grid.x, at.y / grid.y), in_pixel.y * grid.x + in_pixel.x);
     o_color = vec4(float(raw & 0xFFu), float((raw >> 8u) & 0xFFu), float((raw >> 16u) & 0xFFu), float(raw >> 24u)) / 255.0;
     gl_FragDepth = prm(4u) != 0u ? float(raw & 0xFFFFFFu) / 16777216.0 : 0.0;
 }
@@ -781,15 +800,16 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D target;
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
-    if (id.x >= prm(5u) || id.y >= prm(6u)) return;
-    uint x = prm(3u) + id.x, y = prm(4u) + id.y, value;
-    vec4 v = texelFetch(target, ivec2(int(x), int(y)), 0);
+    uvec2 grid = uvec2(SX, SY), at = id / grid, in_pixel = id % grid;
+    if (at.x >= prm(5u) || at.y >= prm(6u)) return;
+    uint x = prm(3u) + at.x, y = prm(4u) + at.y, value;
+    vec4 v = texelFetch(target, ivec2(uvec2(x, y) * grid + in_pixel), 0);
     if (prm(7u) != 0u) {
         value = min(uint(v.r * 16777216.0), 0xFFFFFFu);
     } else {
         uvec4 c = uvec4(v * 255.0 + 0.5);
         value = c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
     }
-    store(locate(prm(2u), prm(0u), prm(1u), x, y), 0u, value);
+    store(locate(prm(2u), prm(0u), prm(1u), x, y), in_pixel.y * grid.x + in_pixel.x, value);
 }
 #endif
