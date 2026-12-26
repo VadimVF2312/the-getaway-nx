@@ -66,6 +66,7 @@ struct Options {
     std::uint64_t max_frames = 0;
     std::string misses_path;
     std::string disc_path;
+    bool disc_thread = false; // read the disc on a thread of its own
     bool trace_iop_modules = false;
     bool trace_iop_hle = false;
     std::string frames_dir;

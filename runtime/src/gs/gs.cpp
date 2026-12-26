@@ -634,13 +634,15 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
     kick(draw);
 }
 
+// Looked up once at the start: a static inside a function is checked on every call, with a barrier.
+const char *const g_trace_seq = std::getenv("PS2_TRACE_GSSEQ");
+
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
     ++g_writes[reg & 127u];
     constexpr std::uint64_t kVertexRegs = (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
     if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
-    static const char *seq = std::getenv("PS2_TRACE_GSSEQ");
-    if (seq) {
+    if (const char *const seq = g_trace_seq) [[unlikely]] {
         static std::uint64_t n = 0, start = std::strtoull(seq, nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(value));
     }
@@ -758,8 +760,7 @@ void signal(std::uint32_t reg, std::uint64_t value) {
 
 void write_packed(std::uint32_t reg, const Reg128 &q) {
     State &s = g_state;
-    static const char *const seq = std::getenv("PS2_TRACE_GSSEQ");
-    if (seq) [[unlikely]] {
+    if (const char *const seq = g_trace_seq) [[unlikely]] {
         static std::uint64_t n = 0, start = std::strtoull(seq, nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(q.d[0]));
     }
@@ -802,7 +803,7 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
 
 void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg, std::uint32_t &loop, const std::uint8_t *data, std::uint32_t qwords) {
     State &s = g_state;
-    static const bool traced = std::getenv("PS2_TRACE_GSSEQ") != nullptr;
+    const bool traced = g_trace_seq != nullptr;
     std::uint32_t at = reg, loops = loop;
     for (std::uint32_t i = 0; i < qwords; ++i, data += 16) {
         Reg128 q;

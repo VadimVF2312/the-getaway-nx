@@ -20,6 +20,8 @@ struct Header {
     std::uint32_t type, bytes, arg0, arg1;
 };
 
+// One thread posts, one takes. Each keeps what it last saw of the other's place, so that a message costs neither of them a
+// look into the other's cache unless it has to; and the sleeper is only looked after when there is one.
 class Ring {
 public:
     void start(std::size_t capacity);
@@ -34,10 +36,13 @@ private:
     std::unique_ptr<std::uint8_t[]> buffer_;
     std::uint64_t capacity_ = 0;
     alignas(64) std::atomic<std::uint64_t> head_{0};
+    std::uint64_t tail_seen_ = 0; // by the one that posts
     alignas(64) std::atomic<std::uint64_t> tail_{0};
+    std::uint64_t head_seen_ = 0; // by the one that takes
+    alignas(64) std::atomic<std::uint32_t> consumer_waiting_{0};
+    std::atomic<std::uint32_t> producer_waiting_{0};
     alignas(64) std::atomic<std::uint32_t> posted_{0};
-    alignas(64) std::atomic<std::uint32_t> freed_{0};
-    std::atomic<std::uint32_t> consumer_waiting_{0}, producer_waiting_{0};
+    std::atomic<std::uint32_t> freed_{0};
 #if !defined(__EMSCRIPTEN__) && !(defined(__linux__) && !defined(__SWITCH__))
     std::mutex wake_mutex_;
     std::condition_variable wake_cv_;

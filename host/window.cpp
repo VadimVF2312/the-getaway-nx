@@ -1,5 +1,6 @@
 #include "window.hpp"
 
+#include "ps2/disc.hpp"
 #include "ps2/system.hpp"
 
 #include <SDL.h>
@@ -15,11 +16,13 @@
 #include <mach/mach.h>
 #endif
 #ifdef __SWITCH__
+#include "sample_switch.hpp"
 #include <switch.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -364,40 +367,58 @@ struct PaceTimer {
 void adjust_frame_rate() {
     ps2::Options &o = ps2::g_options;
     static std::uint64_t start = 0;
-    static double paced = 0;
-    static int screens = 0, calm = 0;
+    static double paced = 0, vu_idle = 0, gs_idle = 0;
+    static int screens = 0, calm = 0, late = 0, since_lowered = 1000, patience = 4;
     // A picture that lasts several screens is drawn all at once at its start. Room for the emulation to run on
     // meanwhile keeps the sound and the pace even.
     ps2::set_present_backlog(o.frame_limited ? std::max<std::uint32_t>(2, o.frame_interval) : 2);
     if (!o.frame_auto || !o.frame_limited) {
-        screens = calm = 0;
+        screens = calm = late = 0;
         return;
     }
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (screens++ == 0) {
         start = now;
         paced = g_paced_ms.load();
+        vu_idle = ps2::vu_thread_idle_ms();
+        gs_idle = ps2::thread_waited_ms(2);
         return;
     }
     constexpr int kScreens = 30;
     if (screens <= kScreens) return;
-    const double full = kScreens * 1000.0 / 60.0;
+    const double full = kScreens * 1000.0 / (o.pal ? 50.0 : 60.0);
     const double took = static_cast<double>(now - start) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency());
     double slept = g_paced_ms.load() - paced;
     if (slept < 0) slept = 0; // the speed display starts it over
+    const double vu_slept = ps2::vu_thread_idle_ms() - vu_idle, gs_slept = ps2::thread_waited_ms(2) - gs_idle;
     screens = 0;
+    if (since_lowered < 1000) ++since_lowered;
     const std::uint32_t before = o.frame_interval;
+    // Would the thread still keep up with one screen less to a picture? The fixed part of its work goes on every
+    // screen whatever is drawn: for the emulation that is the sound, the second processor and the game itself.
+    const auto fits = [&](double busy, double fixed) {
+        const double more = static_cast<double>(o.frame_interval) / (o.frame_interval - 1);
+        return busy * (fixed + (1.0 - fixed) * more) < full * 0.94;
+    };
     if (took > full * 1.08 && slept < took * 0.1) {
         calm = 0;
-        o.frame_interval = std::min<std::uint32_t>(6, o.frame_interval + (took > full * 1.6 ? 2 : 1));
-    } else if (o.frame_interval > 1 && (took - slept) * o.frame_interval / (o.frame_interval - 1) < full * 0.85) {
-        if (++calm == 4) --o.frame_interval, calm = 0;
+        // One slow half second is a file being read or a new shader, not too many pictures; unless there have just
+        // been made more of them.
+        if (++late >= 2 || since_lowered < 10) {
+            if (since_lowered < 10) patience = std::min(patience * 2, 64); // that was tried too early
+            o.frame_interval = std::min<std::uint32_t>(6, o.frame_interval + (took > full * 1.6 ? 2 : 1));
+            late = 0;
+        }
     } else {
-        calm = 0;
+        late = 0;
+        if (since_lowered == 40) patience = std::max(4, patience / 2);
+        // A thread that has never waited is not there.
+        const bool room = o.frame_interval > 1 && fits(took - slept, 0.35) && (ps2::vu_thread_idle_ms() <= 0 || fits(took - vu_slept, 0.0)) && (ps2::thread_waited_ms(2) <= 0 || fits(took - gs_slept, 0.0));
+        if (!room) calm = 0;
+        else if (++calm >= patience) --o.frame_interval, calm = since_lowered = 0;
     }
     if (o.frame_interval != before) std::fprintf(stderr, "[speed] now %u pictures a second at most\n", 60 / o.frame_interval);
 }
-
 void pace() {
     adjust_frame_rate();
     const PaceTimer timer;
@@ -445,8 +466,68 @@ double resident_mb() {
 #endif
 }
 
-void show_speed() {
-    static std::uint64_t start = 0, frames = 0;
+#ifdef __SWITCH__
+// The clocks as they really are, written down when they change: the system moves them on its own, and
+// timings from different clocks cannot be compared.
+void log_clocks() {
+    static const PcvModuleId kIds[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+    static const PcvModule kModules[3] = {PcvModule_CpuBus, PcvModule_GPU, PcvModule_EMC};
+    static const bool sessions = hosversionAtLeast(8, 0, 0);
+    static const Result opened = sessions ? clkrstInitialize() : pcvInitialize();
+    static const bool power = R_SUCCEEDED(psmInitialize());
+    static u32 last[3] = {};
+    static int last_charger = -1;
+    static bool failed = false;
+    if (failed) return;
+    u32 now[3] = {};
+    Result rc = opened;
+    for (int i = 0; i < 3 && R_SUCCEEDED(rc); ++i) {
+        if (sessions) {
+            ClkrstSession session;
+            if (R_FAILED(rc = clkrstOpenSession(&session, kIds[i], 3))) break;
+            rc = clkrstGetClockRate(&session, &now[i]);
+            clkrstCloseSession(&session);
+        } else {
+            rc = pcvGetClockRate(kModules[i], &now[i]);
+        }
+    }
+    if (R_FAILED(rc)) {
+        failed = true;
+        std::fprintf(stderr, "[clocks] cannot be read: 0x%X\n", rc);
+        return;
+    }
+    // The system can go back to its own handheld clocks (GPU 307 MHz) and still name the configuration asked for at the
+    // start. Ask again then, through the default one, since asking for what is set already may do nothing.
+    static int asked = 0;
+    if (ps2::g_options.fast_clocks && now[1] < 450000000 && asked < 10 && R_SUCCEEDED(apmInitialize())) {
+        ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+        u32 config = 0;
+        if (R_SUCCEEDED(apmGetPerformanceMode(&mode)) && mode == ApmPerformanceMode_Normal) {
+            ++asked;
+            apmGetPerformanceConfiguration(mode, &config);
+            apmSetPerformanceConfiguration(mode, 0x00020003);
+            const Result set = apmSetPerformanceConfiguration(mode, 0x92220007);
+            std::fprintf(stderr, "[clocks] GPU at %u MHz with %08X set: asked for the fast clocks again (0x%X)\n", now[1] / 1000000, config, set);
+        }
+        apmExit();
+    }
+    PsmChargerType charger = PsmChargerType_Unconnected;
+    u32 battery = 0;
+    if (power) {
+        psmGetChargerType(&charger);
+        psmGetBatteryChargePercentage(&battery);
+    }
+    bool changed = static_cast<int>(charger) != last_charger;
+    for (int i = 0; i < 3; ++i) changed |= now[i] / 1000000 != last[i] / 1000000;
+    if (!changed) return;
+    std::copy(std::begin(now), std::end(now), std::begin(last));
+    last_charger = static_cast<int>(charger);
+    std::fprintf(stderr, "[clocks] now CPU %u MHz, GPU %u MHz, memory %u MHz, %s, battery %u%%, vblank %llu\n", now[0] / 1000000, now[1] / 1000000, now[2] / 1000000,
+                 charger == PsmChargerType_Unconnected ? "no charger" : "on the charger", battery, static_cast<unsigned long long>(ps2::frame_count()));
+}
+#endif
+
+void show_speed() {    static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0, emu_start = 0.0, vu_start = 0.0, gs_start = 0.0;
     static std::uint64_t interpreted_start = 0;
     const auto emu_idle = [] { return ps2::thread_waited_ms(0) + g_paced_ms.load(); };
@@ -477,6 +558,9 @@ void show_speed() {
     SDL_SetWindowTitle(g_window, title);
     static int seconds_shown = 0;
     if (++seconds_shown % 5 == 0) {
+#ifdef __SWITCH__
+        log_clocks();
+#endif
         static double last_time = 0.0, last[3] = {};
         const double time = static_cast<double>(now) / static_cast<double>(SDL_GetPerformanceFrequency()), span = (time - last_time) * 10.0;
         const double parts[3] = {ps2::thread_part_ms(0), ps2::thread_part_ms(1), ps2::thread_waited_ms(1) - ps2::vu_thread_idle_ms()};
@@ -653,13 +737,14 @@ int run_window(const std::function<int()> &emulate) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 4u << 20);
-        pthread_create(&vu_thread, &attr, [](void *) -> void * { use_core(2); ps2::run_vu_thread(); return nullptr; }, nullptr);
+        pthread_create(&vu_thread, &attr, [](void *) -> void * { use_core(2); sample_this_thread("vu"); ps2::run_vu_thread(); return nullptr; }, nullptr);
         pthread_attr_destroy(&attr);
         pthread_detach(vu_thread);
 #else
         std::thread(ps2::run_vu_thread).detach();
 #endif
     }
+    ps2::g_options.disc_thread = true;
     std::atomic<bool> done{false};
     std::atomic<std::uint64_t> frame_ticks{0};
     int result = 0;
@@ -682,6 +767,7 @@ int run_window(const std::function<int()> &emulate) {
     pthread_attr_setstacksize(&emu_attr, 16u << 20);
     pthread_create(&emu_thread, &emu_attr, [](void *p) -> void * {
         use_core(0);
+        sample_this_thread("emu");
         auto *c = static_cast<EmuCtx *>(p);
         *c->result = (*c->fn)();
         c->done->store(true);
@@ -689,6 +775,8 @@ int run_window(const std::function<int()> &emulate) {
         return nullptr;
     }, &ctx);
     pthread_attr_destroy(&emu_attr);
+    sample_this_thread("gs");
+    start_switch_sampler("sdmc:/switch/getaway/samples.txt", use_vu_thread ? 3 : 2);
 #else
     ps2::g_options.on_vblank = [&frame_ticks] {
         static std::uint64_t n = 0;
@@ -707,19 +795,26 @@ int run_window(const std::function<int()> &emulate) {
     });
 #endif
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
-    std::uint64_t loops = 0;
+    std::uint64_t loops = 0, checks = 0;
     std::uint64_t last_frames = 0;
-    std::uint32_t last_pc = 0;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point polled{}, checked = Clock::now();
     std::uint32_t stuck = 0;
-    std::uint32_t stuck_pc = 0;
     while (!done.load()) {
-        poll();
+        // The loop turns with every few messages from the game, the pads are not worth asking that often.
+        const Clock::time_point now = Clock::now();
+        if (now - polled >= std::chrono::milliseconds(4)) {
+            polled = now;
+            poll();
+        }
         const auto r = ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0);
         if (r == ps2::Rendered::idle) ps2::wait_render_work(4);
-        if ((++loops % 600) == 0) {
+        ++loops;
+        if (now - checked >= std::chrono::seconds(2)) {
+            checked = now;
             const std::uint64_t vf = frame_ticks.load(std::memory_order_relaxed);
             const std::uint32_t pc = ps2::ee_pc();
-            std::fprintf(stderr, "[window] loop %llu presented=%d idle=%d busy=%d vblank=%llu pc=%08X\n",
+            if (++checks % 5 == 0) std::fprintf(stderr, "[window] loop %llu presented=%d idle=%d busy=%d vblank=%llu pc=%08X\n",
                 static_cast<unsigned long long>(loops),
                 (r == ps2::Rendered::presented) ? 1 : 0,
                 (r == ps2::Rendered::idle) ? 1 : 0,
@@ -736,24 +831,17 @@ int run_window(const std::function<int()> &emulate) {
                 stuck = 0;
                 last_frames = vf;
             }
-            if (pc == last_pc) {
-                if (++stuck_pc == 3) {
-                    std::fprintf(stderr, "[watchdog] EE PC stuck at %08X, dumping EE/IOP state\n", pc);
-                    ps2::dump_runtime_state();
-                    stuck_pc = 0;
-                }
-            } else {
-                stuck_pc = 0;
-                last_pc = pc;
-            }
         }
     }
 #ifdef __SWITCH__
+    stop_switch_sampler();
     pthread_join(emu_thread, nullptr);
+    ps2::disc::stop_read_thread();
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     restore_clocks();
 #else
     emulation.join();
+    ps2::disc::stop_read_thread();
 #endif
     SDL_Quit();
     std::fflush(nullptr);

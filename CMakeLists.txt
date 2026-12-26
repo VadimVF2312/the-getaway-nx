@@ -122,6 +122,8 @@ if(PS2_GENERATED)
         target_compile_options(ps2game PRIVATE /wd4101 /wd4102 /wd4189 /wd4244 /wd4267 /bigobj)
     else()
         target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
+        # A product and a sum made into one operation round differently from the PlayStation 2 and from the PC build.
+        target_compile_options(ps2game PRIVATE -ffp-contract=off)
     endif()
 
     if(EMSCRIPTEN)
@@ -145,7 +147,7 @@ if(PS2_GENERATED)
     endif()
 
     if(NINTENDO_SWITCH)
-        add_executable(ps2run host/main.cpp host/window.cpp host/settings.cpp)
+        add_executable(ps2run host/main.cpp host/window.cpp host/settings.cpp host/sample_switch.cpp)
         target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW PS2_SWITCH)
         option(PS2_SWITCH_NXLINK "Enable nxlink stdio for Switch builds" OFF)

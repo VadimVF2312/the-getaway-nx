@@ -2,13 +2,20 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <system_error>
+#include <thread>
 #include <vector>
+
+#ifdef __SWITCH__
+#include <pthread.h>
+#include <switch.h>
+#endif
 
 namespace ps2::disc {
 
@@ -32,6 +39,95 @@ std::string g_root;
 std::vector<std::vector<std::uint8_t>> g_meta_sectors; // synthesized ISO9660 sectors (index = LBA)
 
 void close_host_files();
+
+// Reads asked for with ready() go to a thread of their own: the card takes milliseconds, and the
+// emulation would stand still for them.
+struct Ahead {
+    std::uint64_t offset = 0, order = 0;
+    std::size_t size = 0;
+    enum { Free, Queued, Reading, Done } stage = Free;
+    std::vector<std::uint8_t> data;
+};
+struct ReadThread {
+    std::mutex mutex;
+    std::condition_variable changed;
+    Ahead slots[8];
+    std::uint64_t order = 0;
+    bool stop = false;
+#ifdef __SWITCH__
+    pthread_t thread{};
+#else
+    std::thread thread;
+#endif
+};
+ReadThread *g_ahead = nullptr;
+std::mutex g_reader_mutex; // the reader moves the position of a file
+
+std::size_t read_now(std::uint64_t offset, void *out, std::size_t size) {
+    const std::lock_guard<std::mutex> lock(g_reader_mutex);
+    return g_reader(offset, out, size);
+}
+
+void read_ahead(ReadThread &t) {
+    std::unique_lock<std::mutex> lock(t.mutex);
+    for (;;) {
+        Ahead *next = nullptr;
+        for (Ahead &a : t.slots)
+            if (a.stage == Ahead::Queued && (!next || a.order < next->order)) next = &a;
+        if (t.stop) return;
+        if (!next) {
+            t.changed.wait(lock);
+            continue;
+        }
+        next->stage = Ahead::Reading;
+        lock.unlock();
+        next->data.resize(next->size);
+        const std::size_t got = read_now(next->offset, next->data.data(), next->size);
+        lock.lock();
+        next->data.resize(std::min(got, next->size));
+        next->stage = Ahead::Done;
+        t.changed.notify_all();
+    }
+}
+
+Ahead *find_ahead(ReadThread &t, std::uint64_t offset, std::size_t size) {
+    for (Ahead &a : t.slots)
+        if (a.stage != Ahead::Free && a.offset == offset && a.size == size) return &a;
+    return nullptr;
+}
+
+bool ready_ahead(ReadThread &t, std::uint64_t offset, std::size_t size) {
+    const std::lock_guard<std::mutex> lock(t.mutex);
+    if (const Ahead *a = find_ahead(t, offset, size)) return a->stage == Ahead::Done;
+    Ahead *place = nullptr;
+    for (Ahead &a : t.slots) {
+        if (a.stage == Ahead::Queued || a.stage == Ahead::Reading) continue;
+        // A free one, or else the oldest that nobody came for.
+        if (!place || (place->stage != Ahead::Free && (a.stage == Ahead::Free || a.order < place->order))) place = &a;
+    }
+    if (!place) return false; // asked again later
+    place->offset = offset;
+    place->size = size;
+    place->order = ++t.order;
+    place->stage = Ahead::Queued;
+    t.changed.notify_all();
+    return false;
+}
+
+std::size_t read_any(std::uint64_t offset, void *out, std::size_t size) {
+    if (g_ahead) {
+        ReadThread &t = *g_ahead;
+        std::unique_lock<std::mutex> lock(t.mutex);
+        if (Ahead *a = find_ahead(t, offset, size)) {
+            t.changed.wait(lock, [&] { return a->stage == Ahead::Done; });
+            const std::size_t got = a->data.size();
+            std::memcpy(out, a->data.data(), got);
+            a->stage = Ahead::Free;
+            return got;
+        }
+    }
+    return read_now(offset, out, size);
+}
 
 std::uint32_t u32(const std::uint8_t *p) {
     std::uint32_t v;
@@ -88,6 +184,7 @@ void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
 }
 
 void clear() {
+    stop_read_thread();
     close_host_files();
     if (g_file) {
         std::fclose(g_file);
@@ -504,13 +601,58 @@ bool is_open() { return static_cast<bool>(g_reader); }
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
-    const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
+    const std::size_t got = read_any(static_cast<std::uint64_t>(sector) * kSector, out, want);
     if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, want - got);
     return got > 0 || !count;
 }
 
 bool ready(std::uint32_t sector, std::uint32_t count) {
+    if (g_ahead && count) return ready_ahead(*g_ahead, static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
     return !g_probe || g_probe(static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
+}
+
+void start_read_thread() {
+    if (g_ahead || g_probe || !g_reader) return;
+    auto *t = new ReadThread;
+#ifdef __SWITCH__
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256u << 10);
+    const int failed = pthread_create(&t->thread, &attr, [](void *p) -> void * {
+        // It hardly computes, so it may go before the VU thread it shares the core with.
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1u << 2);
+        svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
+        read_ahead(*static_cast<ReadThread *>(p));
+        return nullptr;
+    }, t);
+    pthread_attr_destroy(&attr);
+    if (failed) {
+        std::fprintf(stderr, "[disc] no thread for reading: %d\n", failed);
+        delete t;
+        return;
+    }
+#else
+    t->thread = std::thread([t] { read_ahead(*t); });
+#endif
+    g_ahead = t;
+    std::fprintf(stderr, "[disc] reads go to their own thread\n");
+}
+
+void stop_read_thread() {
+    if (!g_ahead) return;
+    ReadThread *t = g_ahead;
+    {
+        const std::lock_guard<std::mutex> lock(t->mutex);
+        t->stop = true;
+    }
+    t->changed.notify_all();
+#ifdef __SWITCH__
+    pthread_join(t->thread, nullptr);
+#else
+    t->thread.join();
+#endif
+    g_ahead = nullptr;
+    delete t;
 }
 
 std::optional<Entry> find(const std::string &raw) {

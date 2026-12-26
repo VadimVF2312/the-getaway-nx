@@ -89,18 +89,44 @@ struct Result {
     bool invalid;
 };
 
+// The quotient of two positive numbers cut off after 24 bits, as the double division below gives it, at half the price:
+// the rounded one, less one if what it leaves of the dividend is negative. Only far from the ends of the range, where
+// neither the quotient nor the rest can overflow or vanish.
+inline bool quick_div(std::uint32_t a, std::uint32_t b, std::uint32_t &q) {
+    const std::uint32_t ea = a >> 23, eb = b >> 23;
+    if (ea - 67u > 120u || eb - 67u > 120u) return false;
+    const float x = std::bit_cast<float>(a), y = std::bit_cast<float>(b), r = x / y;
+    q = std::bit_cast<std::uint32_t>(r);
+#if defined(__aarch64__)
+    if (__builtin_fmaf(-r, y, x) < 0.0f) --q;
+#else
+    if (static_cast<double>(r) * y > x) --q;
+#endif
+    return true;
+}
+
 inline Result div(std::uint32_t a, std::uint32_t b) {
     a = flush(a);
     b = flush(b);
     const std::uint32_t sign = (a ^ b) & kSign;
     if (!(b & kAbs)) return {sign | kAbs, true};
     if (!(a & kAbs)) return {sign, false};
+    if (std::uint32_t q; quick_div(a & kAbs, b & kAbs, q)) return {sign | q, false};
     return {from_double(to_double(a) / to_double(b)), false};
 }
 
 inline std::uint32_t sqrt(std::uint32_t a) {
     a = flush(a) & kAbs;
     if (!a) return 0;
+    if ((a >> 23) - 64u <= 127u) {
+        const float x = std::bit_cast<float>(a), r = std::sqrt(x);
+        const auto s = std::bit_cast<std::uint32_t>(r);
+#if defined(__aarch64__)
+        return s - (__builtin_fmaf(-r, r, x) < 0.0f ? 1u : 0u);
+#else
+        return s - (static_cast<double>(r) * r > x ? 1u : 0u);
+#endif
+    }
     return from_double(std::sqrt(to_double(a)));
 }
 

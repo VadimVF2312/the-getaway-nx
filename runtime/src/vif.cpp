@@ -33,7 +33,17 @@ std::uint8_t g_dry_run[16384];
 
 bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu; }
 bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
+// The unit as the running thread sees it. Asking for the thread takes a call, too much for every command.
+struct Side {
+    Unit &u;
+    bool vu, dry;
+};
 Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
+
+Side side(int unit) {
+    const bool vu = on_vu_thread();
+    return {unit == 1 && vu ? g_vu_side : g_units[unit], vu, unit == 1 && !vu && gs::queue::vu_active()};
+}
 
 std::uint8_t *vu_data(int unit) { return unit ? g_vu1_mem : g_vu0_mem; }
 std::uint32_t vu_qwords(int unit) { return unit ? 1024u : 256u; }
@@ -56,14 +66,14 @@ std::uint32_t unpack_words(std::uint32_t cmd, const Unit &u, std::uint32_t num) 
     return (data * bits + 31) / 32;
 }
 
-void run_vu(int unit, std::uint32_t address) {
-    Unit &u = state(unit);
+void run_vu(const Side &s, int unit, std::uint32_t address) {
+    Unit &u = s.u;
     if (unit == 1) {
         u.top = u.tops;
         u.itop = u.itops;
         u.dbf = !u.dbf;
         u.tops = u.base + (u.dbf ? u.ofst : 0);
-        if (shadow(unit)) return;
+        if (s.dry) return;
         vu::set_tops(1, u.top, u.itop);
     } else {
         u.itop = u.itops;
@@ -125,9 +135,9 @@ constexpr FastUnpack kFastUnpack[4][4][2] = {
     {{fast_pair<16>(1, false), fast_pair<16>(1, true)}, {fast_pair<16>(2, false), fast_pair<16>(2, true)}, {fast_pair<16>(3, false), fast_pair<16>(3, true)}, {fast_pair<16>(4, false), fast_pair<16>(4, true)}},
 };
 
-void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-    Unit &u = state(unit);
-    const bool dry = shadow(unit);
+void unpack(const Side &s, int unit, std::uint32_t cmd, const std::uint32_t *data) {
+    Unit &u = s.u;
+    const bool dry = s.dry;
     if (dry && u.mode != 2) {
         u.num = 0;
         return;
@@ -204,8 +214,7 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     u.num = 0;
 }
 
-std::uint32_t data_words(int unit, std::uint32_t cmd) {
-    const Unit &u = state(unit);
+std::uint32_t data_words(const Unit &u, std::uint32_t cmd) {
     const std::uint32_t op = (cmd >> 24) & 0x7Fu;
     const std::uint32_t num = (cmd >> 16) & 0xFFu;
     switch (op) {
@@ -222,18 +231,18 @@ std::uint32_t data_words(int unit, std::uint32_t cmd) {
 struct Recent { std::uint32_t cmd, data[4], tops, cycle, mode, mask; };
 Recent g_recent[256];
 std::uint32_t g_recent_at = 0;
+const bool g_keep_recent = std::getenv("PS2_VU_SNAP") != nullptr;
 
-void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-    Unit &u = state(unit);
-    static const bool keep = std::getenv("PS2_VU_SNAP") != nullptr;
-    if (keep && unit == 1 && (cmd >> 24 & 0x7Fu)) {
+void execute(const Side &s, int unit, std::uint32_t cmd, const std::uint32_t *data) {
+    Unit &u = s.u;
+    if (g_keep_recent && unit == 1 && (cmd >> 24 & 0x7Fu)) {
         Recent &r = g_recent[g_recent_at++ % 256];
         r = {cmd, {}, u.tops, u.cycle, u.mode, u.mask};
-        std::memcpy(r.data, data, std::min<std::uint32_t>(data_words(unit, cmd), 4) * 4);
+        std::memcpy(r.data, data, std::min<std::uint32_t>(data_words(u, cmd), 4) * 4);
     }
     const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
     u.code = cmd;
-    if (!on_vu_thread()) ++g_commands[unit][op];
+    if (!s.vu) ++g_commands[unit][op];
     switch (op) {
     case 0x00: break;
     case 0x01: u.cycle = imm; break;
@@ -244,13 +253,13 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     case 0x06: gif::set_path3_masked((imm >> 15) & 1u); break;
     case 0x07: u.mark = imm; break;
     case 0x10: case 0x11: case 0x13: break;
-    case 0x14: case 0x15: run_vu(unit, imm * 8u); break;
-    case 0x17: run_vu(unit, shadow(unit) ? 0u : vu::tpc(unit)); break;
+    case 0x14: case 0x15: run_vu(s, unit, imm * 8u); break;
+    case 0x17: run_vu(s, unit, s.dry ? 0u : vu::tpc(unit)); break;
     case 0x20: u.mask = data[0]; break;
     case 0x30: std::memcpy(u.row, data, 16); break;
     case 0x31: std::memcpy(u.col, data, 16); break;
     case 0x4A: {
-        if (shadow(unit)) break;
+        if (s.dry) break;
         std::uint8_t *code = unit ? g_vu1_code : g_vu0_code;
         const std::uint32_t size = unit ? 16384u : 4096u;
         const std::uint32_t count = num ? num : 256u;
@@ -265,30 +274,45 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
         break;
     }
     case 0x50: case 0x51:
-        if (shadow(unit)) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
+        if (s.dry) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
         else gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
         break;
     default:
-        if ((op & 0x60u) == 0x60u) unpack(unit, cmd, data);
+        if ((op & 0x60u) == 0x60u) unpack(s, unit, cmd, data);
         else std::fprintf(stderr, "[vif%d] unknown command 0x%08X\n", unit, cmd);
         break;
     }
     if ((cmd & 0x80000000u) && !(u.err & 1u)) {
         u.stat |= 0xC00u;
         u.stalled = true;
-        if (!on_vu_thread()) unit ? dmac::vif1_interrupt() : hw::intc_raise(4u);
+        if (!s.vu) unit ? dmac::vif1_interrupt() : hw::intc_raise(4u);
     }
 }
 
 std::size_t run(int unit, const std::uint32_t *words, std::size_t count) {
-    Unit &u = state(unit);
+    const Side s = side(unit);
+    Unit &u = s.u;
     std::size_t pos = 0;
     while (pos < count && !u.stalled) {
         const std::uint32_t cmd = words[pos];
         const std::size_t start = pos + 1;
-        const std::uint32_t need = data_words(unit, cmd);
+        if (!cmd && !g_keep_recent) {
+            u.code = 0;
+            if (!s.vu) ++g_commands[unit][0];
+            pos = start;
+            continue;
+        }
+        const std::uint32_t need = data_words(u, cmd);
         if (start + need > count) break;
-        execute(unit, cmd, words + start);
+        // The emulation thread only keeps the registers right: data for the VU's memory is just stepped over.
+        if (s.dry && (cmd & 0xE0000000u) == 0x60000000u && u.mode != 2 && !g_keep_recent) {
+            u.code = cmd;
+            u.num = 0;
+            ++g_commands[unit][cmd >> 24];
+            pos = start + need;
+            continue;
+        }
+        execute(s, unit, cmd, words + start);
         pos = start + need;
     }
     return pos;
@@ -347,6 +371,13 @@ void transfer_tag(int unit, const std::uint8_t *tag) {
     // in the middle of a command has only its upper half feed that command's data:
     // True Crime: New York City splits an UNPACK across a REF and the CNT after it,
     // with the words between them in that CNT's tag.
+    if (u.pending.empty() && !u.stalled) {
+        std::uint32_t whole[4] = {};
+        std::memcpy(whole + 2, tag + 8, 8);
+        const std::size_t pos = run(unit, whole, 4);
+        if (pos < 4) u.pending.assign(whole + pos, whole + 4);
+        return;
+    }
     std::uint32_t words[2];
     std::memcpy(words, tag + 8, 8);
     if (u.pending.empty() || u.stalled) u.pending.insert(u.pending.end(), 2, 0u);

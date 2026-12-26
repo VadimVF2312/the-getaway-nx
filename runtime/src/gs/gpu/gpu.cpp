@@ -2326,28 +2326,71 @@ bool init(Mode m) {
     return true;
 }
 
+namespace {
+
+#if defined(__GNUC__)
+#define PS2_APART __attribute__((noinline))
+#else
+#define PS2_APART __declspec(noinline)
+#endif
+
+PS2_APART void update_setup(const State &st, std::uint64_t attr) {
+    SetupCache &cache = g_setup_cache;
+    cache.generation = g_setup_generation;
+    cache.attr = attr;
+    cache.clut = g_clut_slot;
+    cache.pushed = 0;
+    const std::uint32_t *w = cache.setup;
+    cache.flags = make_setup(st, attr, cache.setup);
+    cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
+                (static_cast<std::uint64_t>(w[5]) << 26) | (static_cast<std::uint64_t>(w[6]) << 40);
+    if (cache.flags & 2u) {
+        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+        const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
+        cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
+    }
+}
+
+// Whether a triangle covers no pixel: it has no area, or lies outside the scissor. In sixteenths of a pixel, exactly
+// what draw_prim finds out later with much more work.
+bool covers_nothing(const Context &c, const std::uint32_t *setup, const Vertex *v) {
+    const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+    const int x0 = static_cast<int>(v[0].x), y0 = static_cast<int>(v[0].y), x1 = static_cast<int>(v[1].x), y1 = static_cast<int>(v[1].y), x2 = static_cast<int>(v[2].x), y2 = static_cast<int>(v[2].y);
+    if (static_cast<std::int64_t>(x1 - x0) * (y2 - y0) == static_cast<std::int64_t>(x2 - x0) * (y1 - y0)) return true;
+    const auto low = [](int at, std::uint32_t samples) {
+        const int n = (at * static_cast<int>(samples) + 15) >> 4;
+        return samples == 1 ? n : samples == 2 ? n >> 1 : (n >= 0 ? n / 3 : -((2 - n) / 3));
+    };
+    const int minx = std::max({static_cast<int>(setup[10] & 0xFFFFu), low(std::min({x0, x1, x2}) - ofx, g_sx), 0});
+    const int maxx = std::min({static_cast<int>(setup[10] >> 16), (std::max({x0, x1, x2}) - ofx - 1) >> 4, 2047});
+    if (minx > maxx) return true;
+    const int miny = std::max({static_cast<int>(setup[11] & 0xFFFFu), low(std::min({y0, y1, y2}) - ofy, g_sy), 0});
+    const int maxy = std::min({static_cast<int>(setup[11] >> 16), (std::max({y0, y1, y2}) - ofy - 1) >> 4, 2047});
+    return miny > maxy;
+}
+
+const bool g_no_shuffle = std::getenv("PS2_NO_SHUFFLE") != nullptr;
+
+PS2_APART void draw_prim(const State &st, const Vertex *v, int count, std::uint64_t attr);
+
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
     if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
     const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
+    if (g_setup_cache.generation != g_setup_generation || g_setup_cache.attr != attr || g_setup_cache.clut != g_clut_slot) update_setup(st, attr);
+    if (prim >= 3 && prim <= 5 && (count < 3 || covers_nothing(st.ctx[(attr >> 9) & 1u], g_setup_cache.setup, v))) return;
+    draw_prim(st, v, count, attr);
+}
+
+namespace {
+
+void draw_prim(const State &st, const Vertex *v, int count, std::uint64_t attr) {
+    const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
     const Context &c = st.ctx[(attr >> 9) & 1u];
     SetupCache &cache = g_setup_cache;
-    if (cache.generation != g_setup_generation || cache.attr != attr || cache.clut != g_clut_slot) {
-        cache.generation = g_setup_generation;
-        cache.attr = attr;
-        cache.clut = g_clut_slot;
-        cache.pushed = 0;
-        const std::uint32_t *w = cache.setup;
-        cache.flags = make_setup(st, attr, cache.setup);
-        cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
-                    (static_cast<std::uint64_t>(w[5]) << 26) | (static_cast<std::uint64_t>(w[6]) << 40);
-        if (cache.flags & 2u) {
-            const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
-            const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
-            cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
-        }
-    }
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
     const bool fst = flags & 16u, iip = flags & 1u;
@@ -2473,8 +2516,7 @@ void draw(const State &st, const Vertex *v, int count) {
     bool shuffled = false;
 #ifdef PS2_GL
     Area strip_write = {setup[1], setup[2], setup[3], minx, miny, maxx, maxy}, strip_read = {};
-    static const bool no_shuffle = std::getenv("PS2_NO_SHUFFLE") != nullptr;
-    const bool strip = !no_shuffle && prim == 6 && !streamed && shuffle_read(rec, setup, strip_write, strip_read);
+    const bool strip = !g_no_shuffle && prim == 6 && !streamed && shuffle_read(rec, setup, strip_write, strip_read);
     if (g_shuffle.on) {
         shuffled = strip && shuffle_join(strip_write, strip_read);
         if (!shuffled) emit_all();
@@ -2545,6 +2587,8 @@ void draw(const State &st, const Vertex *v, int count) {
     b.maxx = std::max(b.maxx, maxx);
     b.maxy = std::max(b.maxy, maxy);
     if (b.prims.size() >= kPrimWords * 65536) emit_all();
+}
+
 }
 
 void image_begin(const State &s) {
@@ -3023,12 +3067,14 @@ bool present(const DisplaySource &src, bool behind) {
     if (!g_surface) return false;
 #ifdef PS2_GL
     // Each picture on the screen waits its turn there. The game keeps one up for several screens; when the drawing
-    // is late, showing it again would only hold up the next one.
+    // is late, showing it again would only hold up the next one. In play and cutscenes the game swaps two frames, so the
+    // same one is the same picture, and waiting for the screen with it takes time from drawing the next.
     static DisplaySource last_source{};
     static std::chrono::steady_clock::time_point shown_at{};
     static const bool every = std::getenv("PS2_SHOW_ALL") != nullptr;
     const auto now = std::chrono::steady_clock::now();
-    if (behind && !every && std::memcmp(&last_source, &src, sizeof src) == 0 && now - shown_at < std::chrono::milliseconds(150)) {
+    const bool repeat = behind || (g_options.frame_limited && g_options.frame_interval > 1 && !src.halved);
+    if (repeat && !every && std::memcmp(&last_source, &src, sizeof src) == 0 && now - shown_at < std::chrono::milliseconds(150)) {
         ++g_times.skipped;
         return true;
     }

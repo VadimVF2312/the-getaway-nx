@@ -26,6 +26,10 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 bool is_open();
 bool read(std::uint32_t sector, std::uint32_t count, void *out);
 bool ready(std::uint32_t sector, std::uint32_t count);
+// From here on ready() starts a read in the background and says whether it has finished. The timing of the
+// game then depends on the card. Both are called while no other thread reads.
+void start_read_thread();
+void stop_read_thread();
 std::optional<Entry> find(const std::string &path);
 std::uint32_t layer1_start();
 std::uint64_t sector_count();

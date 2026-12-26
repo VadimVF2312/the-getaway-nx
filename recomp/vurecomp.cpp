@@ -185,12 +185,13 @@ Upper upper(std::uint32_t hi, bool flags_live) {
         }
         const std::string ns = operand(fs);
         if (kind == Madd || kind == Msub) u.shadow_reads.push_back(kAcc);
+        const char *how = target == kAcc ? "a" : "n";
         switch (kind) {
-        case Add: u.pre += std::format("const v4u uv = vaddn({}, {}); ", ns, nb); break;
-        case Sub: u.pre += std::format("const v4u uv = vsubn({}, {}); ", ns, nb); break;
-        case Mul: u.pre += std::format("const v4u uv = vmuln({}, {}); ", ns, nb); break;
-        case Madd: u.pre += std::format("const v4u uv = vmaddn(nacc, {}, {}); ", ns, nb); break;
-        default: u.pre += std::format("const v4u uv = vmsubn(nacc, {}, {}); ", ns, nb); break;
+        case Add: u.pre += std::format("const v4u uv = vadd{}({}, {}); ", how, ns, nb); break;
+        case Sub: u.pre += std::format("const v4u uv = vsub{}({}, {}); ", how, ns, nb); break;
+        case Mul: u.pre += std::format("const v4u uv = vmul{}({}, {}); ", how, ns, nb); break;
+        case Madd: u.pre += std::format("const v4u uv = vmadd{}(nacc, {}, {}); ", how, ns, nb); break;
+        default: u.pre += std::format("const v4u uv = vmsub{}(nacc, {}, {}); ", how, ns, nb); break;
         }
     }
     if (vector) {
@@ -570,7 +571,7 @@ std::string generate(const Program &p, std::string &name) {
     for (std::uint32_t pc : pcs)
         for (int reg : upper(word(p.code, pc + 4), true).shadow_reads) shadowed.insert(reg);
     name = std::format("vu{}_{:016X}", p.unit, p.key);
-    std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
+    std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *__restrict mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
                                 name);
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     for (int reg : shadowed) o += std::format("    v4u {} = vfix(vload({}));\n", shadow(reg), raw(reg));
@@ -643,7 +644,10 @@ std::string generate(const Program &p, std::string &name) {
         replace_all(o, "vu::itop(1)", "vu::itop(0)");
         replace_all(o, "qword(mem, ", "qword0(mem, ");
     }
-    return local_vi(o);
+    o = local_vi(o);
+    replace_all(o, "vu::kick(", "vu::kick(mem, ");
+    replace_all(o, "vu::interpret(", "vu::interpret(mem, ");
+    return o;
 }
 
 }
@@ -713,7 +717,7 @@ int main(int argc, char **argv) {
         std::ofstream(out_dir / std::format("vu1_{:03}.cpp", first / per_file)) << text;
     }
     std::string table = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n";
-    for (const auto &n : names) table += std::format("void {}(ps2::Vu0Regs &r, std::uint8_t *mem);\n", n);
+    for (const auto &n : names) table += std::format("void {}(ps2::Vu0Regs &r, std::uint8_t *__restrict mem);\n", n);
     table += "\nconst ps2::vu::Program kVuPrograms[] = {\n";
     for (std::size_t i = 0; i < programs.size(); ++i) table += std::format("    {{0x{:016X}ull, {}}},\n", tagged(programs[i]), names[i]);
     if (programs.empty()) table += "    {0, nullptr},\n";

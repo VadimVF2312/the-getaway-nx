@@ -1,4 +1,7 @@
 #include "settings.hpp"
+#ifdef __SWITCH__
+#include "sample_switch.hpp"
+#endif
 
 #include "ps2/system.hpp"
 
@@ -66,6 +69,10 @@ void set_option(const std::string &key, std::string value) {
     } else if (key == "clocks") {
         o.fast_clocks = value != "normal";
         if (value != "normal" && value != "fast") std::fprintf(stderr, "[settings] clocks must be fast or normal, not \"%s\"\n", value.c_str());
+    } else if (key == "profile") {
+#ifdef __SWITCH__
+        g_profile_on = value != "off"; // samples.txt, for finding what to speed up
+#endif
     } else if (key == "renderer") {
         o.software = value == "software";
         o.hardware = value != "exact";

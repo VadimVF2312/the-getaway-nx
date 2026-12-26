@@ -29,6 +29,21 @@ std::uint32_t top(int unit);
 std::uint32_t itop(int unit);
 void interpret(int unit, std::uint32_t pc);
 
+// The compiled programs promise that their memory is apart from their registers (__restrict), so that registers can stay
+// in the processor. These two calls do look at that memory, without being given it: the pointer is handed out around
+// them, and everything has to be in place by then.
+PS2_VU_INLINE void share_memory(std::uint8_t *mem) { __asm__ volatile("" : : "r"(mem) : "memory"); }
+PS2_VU_INLINE void kick(std::uint8_t *mem, int unit, std::uint32_t address) {
+    share_memory(mem);
+    kick(unit, address);
+    share_memory(mem);
+}
+PS2_VU_INLINE void interpret(std::uint8_t *mem, int unit, std::uint32_t pc) {
+    share_memory(mem);
+    interpret(unit, pc);
+    share_memory(mem);
+}
+
 using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
 
 // Every thread that runs compiled programs has to call this before the first one.
@@ -465,8 +480,16 @@ PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vfix((v4u)f); }
 PS2_VU_INLINE v4u vaddn(v4u a, v4u b) { return vout((v4f)a + (v4f)b); }
 PS2_VU_INLINE v4u vsubn(v4u a, v4u b) { return vout((v4f)a - (v4f)b); }
 PS2_VU_INLINE v4u vmuln(v4u a, v4u b) { return vout((v4f)a * (v4f)b); }
-PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout((v4f)acc + vnorm((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout((v4f)acc - vnorm((v4f)a * (v4f)b)); }
+// A product or an accumulator that ran over stays infinite until the result is written to a register: the sum comes out
+// as the largest number either way, unless it takes two that ran over in opposite directions.
+PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout((v4f)acc + (v4f)a * (v4f)b); }
+PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout((v4f)acc - (v4f)a * (v4f)b); }
+// For the accumulator.
+PS2_VU_INLINE v4u vadda(v4u a, v4u b) { return (v4u)((v4f)a + (v4f)b); }
+PS2_VU_INLINE v4u vsuba(v4u a, v4u b) { return (v4u)((v4f)a - (v4f)b); }
+PS2_VU_INLINE v4u vmula(v4u a, v4u b) { return (v4u)((v4f)a * (v4f)b); }
+PS2_VU_INLINE v4u vmadda(v4u acc, v4u a, v4u b) { return (v4u)((v4f)acc + (v4f)a * (v4f)b); }
+PS2_VU_INLINE v4u vmsuba(v4u acc, v4u a, v4u b) { return (v4u)((v4f)acc - (v4f)a * (v4f)b); }
 PS2_VU_INLINE v4u vadd(v4u a, v4u b) { return vaddn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
@@ -500,6 +523,17 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
 #endif
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
+#if defined(__aarch64__)
+    // This conversion keeps to the ends of the range by itself.
+    const float32x4_t v = (float32x4_t)vfix(x);
+    switch (fraction) {
+    case 0: return (v4u)vcvtq_s32_f32(v);
+    case 4: return (v4u)vcvtq_n_s32_f32(v, 4);
+    case 12: return (v4u)vcvtq_n_s32_f32(v, 12);
+    case 15: return (v4u)vcvtq_n_s32_f32(v, 15);
+    default: break;
+    }
+#endif
     const v4f f = (v4f)vfix(x) * static_cast<float>(1u << fraction);
     const v4i big = f >= 2147483648.0f;
     const v4i small = f < -2147483648.0f;
@@ -510,7 +544,11 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
 PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     const v4i v = (v4i)x;
     v4f f = __builtin_convertvector(v, v4f);
+#if defined(__aarch64__)
+    if (vmaxvq_u32((uint32x4_t)(x + 0x01000000u)) > 0x02000000u) {
+#else
     if (vany_i((v4i)(x + 0x01000000u > 0x02000000u))) {
+#endif
         const v4i big = f >= 2147483648.0f;
         const v4i back = __builtin_convertvector((v4f)((v4i)f & ~big), v4i);
         const v4i over = big | ((v >= 0) & (back > v)) | ((v < 0) & (back < v));
@@ -550,7 +588,15 @@ PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
 #endif
 }
 
-PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
+// Which of x, y, z are beyond +w and beyond -w.
+PS2_VU_INLINE std::uint32_t clip_bits(const Reg128 &s, std::uint32_t w) {
+#if defined(__aarch64__)
+    const uint32x4_t v = (uint32x4_t)vload(s), magnitude = vandq_u32(v, vdupq_n_u32(fp::kAbs));
+    // Denormals are zeros, and nothing is not beyond nothing.
+    const uint32x4_t beyond = vandq_u32(vcgtq_u32(magnitude, vdupq_n_u32(w & fp::kAbs)), vcgeq_u32(magnitude, vdupq_n_u32(0x00800000u)));
+    const uint32x4_t negative = vcltzq_s32(vreinterpretq_s32_u32(v));
+    return vaddvq_u32(vandq_u32(beyond, vbslq_u32(negative, (uint32x4_t)(v4u){2u, 8u, 32u, 0u}, (uint32x4_t)(v4u){1u, 4u, 16u, 0u})));
+#else
     const std::int32_t lim = fp::key(w & fp::kAbs);
     std::uint32_t f = 0;
     for (int i = 0; i < 3; ++i) {
@@ -558,19 +604,12 @@ PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::u
         if (x > lim) f |= 1u << (i * 2);
         if (x < -lim) f |= 2u << (i * 2);
     }
-    return ((r.clip << 6) | f) & 0xFFFFFFu;
+    return f;
+#endif
 }
 
-PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
-    const std::int32_t lim = fp::key(w & fp::kAbs);
-    std::uint32_t f = 0;
-    for (int i = 0; i < 3; ++i) {
-        const std::int32_t x = fp::key(s.w[i]);
-        if (x > lim) f |= 1u << (i * 2);
-        if (x < -lim) f |= 2u << (i * 2);
-    }
-    r.clip = ((r.clip << 6) | f) & 0xFFFFFFu;
-}
+PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) { return ((r.clip << 6) | clip_bits(s, w)) & 0xFFFFFFu; }
+PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) { r.clip = clip_value(r, s, w); }
 
 struct FlagPipe {
     std::uint32_t t = 16;
